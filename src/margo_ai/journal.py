@@ -37,7 +37,7 @@ class Journal:
                 )
         return events
 
-    def append(self, actor: Literal["human", "program"], type: str, **data: Any) -> None:
+    def append(self, actor: Literal["human", "program"], type: str, **data: Any) -> dict[str, Any]:
         now = datetime.now(UTC).isoformat(timespec="milliseconds")
         event = {"time": now, "actor": actor, "type": type, **data}
         line = json.dumps(event, ensure_ascii=False, allow_nan=False).encode() + b"\n"
@@ -46,6 +46,7 @@ class Journal:
             file.write(line)
             file.flush()
             os.fsync(file.fileno())
+        return event
 
     def _repair_end(self) -> None:
         """Finish or drop a last line that a crash cut short."""
