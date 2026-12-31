@@ -34,10 +34,10 @@ def render(lab: Lab) -> str:
         <b>{escape(best.score.worst_fabric)}</b>.
         Models: <code>designs/{best.id:04d}/</code></p>
         <div class="pair"><figure>{_profile(config, best, lab)}
-        <figcaption>Both fingertips from the side, slightly apart</figcaption></figure>
+        <figcaption>Both fingertips from the side, slightly apart. Corner rounding and screw holes are not drawn</figcaption></figure>
         {_parameters(best)}</div>
-        <p class="note">This design won out of {len(ranking)}, judged by {pulls}
-        {"pull" if pulls == 1 else "pulls"} per fabric. Winners picked this way tend to look a
+        <p class="note">This design won out of {len(ranking)}, judged by
+        {_count(pulls, "pull")} per fabric. Winners picked this way tend to look a
         little better than they are, so repeat the test before relying on it.</p></section>""",
         f"""<section><h2>How design {best.id} holds each fabric</h2>
         {_fabric_chart(config, best)}{_fabric_table(config, best)}</section>""",
@@ -52,11 +52,15 @@ def render(lab: Lab) -> str:
 
 def _summary(lab: Lab, ranking: list[Result]) -> str:
     tester = "simulated" if lab.active.tester == "simulator" else "tested by hand"
-    text = f"{len(ranking)} designs {tester}, {len(lab.stages)} stage(s)."
+    text = f"{_count(len(ranking), 'design')} {tester} in {_count(len(lab.stages), 'stage')}."
     others = len(lab.tested) - len(ranking)
     if others:
         text += f" {others} more are unfinished or were tested under other conditions."
     return text
+
+
+def _count(number: int, noun: str, plural: str = "s") -> str:
+    return f"{number} {noun}{'' if number == 1 else plural}"
 
 
 def _parameters(result: Result) -> str:
@@ -225,7 +229,7 @@ def _history(lab: Lab) -> str:
 
     def flush(time: str) -> None:
         if proposed[0]:
-            text = f"Proposed {proposed[0]} designs in {proposed[1]} batch(es)"
+            text = f"Proposed {_count(proposed[0], 'design')} in {_count(proposed[1], 'batch', 'es')}"
             rows.append((time, "program", text))
             proposed[:] = [0, 0]
 
