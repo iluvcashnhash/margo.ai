@@ -1,0 +1,11 @@
+# Local planning notes
+superpowers/
+.superpowers/
+
+__pycache__/
+*.egg-info/
+.venv/
+.pytest_cache/
+dist/
+build/
+.DS_Store

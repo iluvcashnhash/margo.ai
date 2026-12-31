@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "margo-ai"
+version = "0.1.0"
+description = "Design, print, test, learn: an open loop for 3D-printed gripper fingertips"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+  "manifold3d>=3.0",
+  "numpy>=1.26",
+  "pyyaml>=6.0",
+  "scikit-learn>=1.4",
+  "scipy>=1.11",
+]
+
+[project.scripts]
+margo = "margo_ai.cli:main"
+
+[project.urls]
+Repository = "https://github.com/iluvcashnhash/margo.ai"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/margo_ai"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
