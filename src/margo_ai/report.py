@@ -25,29 +25,47 @@ def render(lab: Lab) -> str:
         raise LabError("there are no results under the current test conditions yet")
     config, best = lab.active, ranking[0]
     warning = f'<p class="warning"><b>⚠ Simulation.</b> {escape(SIMULATED)}</p>'
-    pulls = len(next(iter(best.pulls.values())))
     sections = [
         f"<header><h1>{escape(config.name)}</h1><p>{_summary(lab, ranking)}</p></header>",
         warning if config.tester == "simulator" else "",
-        f"""<section><h2>Best design so far: {best.id}</h2>
-        <p>Score {best.score.total:.2f} out of 1. Weakest fabric:
-        <b>{escape(best.score.worst_fabric)}</b>.
-        Models: <code>designs/{best.id:04d}/</code></p>
-        <div class="pair"><figure>{_profile(config, best, lab)}
-        <figcaption>Both fingertips from the side, slightly apart. Corner rounding and screw holes are not drawn</figcaption></figure>
-        {_parameters(best)}</div>
-        <p class="note">This design won out of {len(ranking)}, judged by
-        {_count(pulls, "pull")} per fabric. Winners picked this way tend to look a
-        little better than they are, so repeat the test before relying on it.</p></section>""",
-        f"""<section><h2>How design {best.id} holds each fabric</h2>
-        {_fabric_chart(config, best)}{_fabric_table(config, best)}</section>""",
+        _leader(lab, ranking)
+        if best.failed is None
+        else "<section><h2>No design has worked yet</h2>"
+        "<p>Every design tested so far was marked as failed.</p></section>",
         f"""<section><h2>Progress</h2>{_progress_chart(ranking)}
         <details><summary>All designs as a table</summary>{_ranking_table(ranking)}</details>
         </section>""",
-        f"<section><h2>Top {min(TOP, len(ranking))}</h2>{_ranking_table(ranking[:TOP])}</section>",
+        f"<section><h2>Top {min(TOP, len(ranking))}</h2>{_ranking_table(ranking[:TOP])}</section>"
+        if best.failed is None
+        else "",
         f"<section><h2>Who decided what</h2>{_history(lab)}</section>",
     ]
     return _PAGE.format(title=escape(config.name), style=_STYLE, body="\n".join(sections), js=_JS)
+
+
+def _leader(lab: Lab, ranking: list[Result]) -> str:
+    config, best = lab.active, ranking[0]
+    pulls = len(next(iter(best.pulls.values())))
+    holes = ""
+    if lab.stages[best.stage - 1].config.mount != config.mount:
+        holes = (
+            f"<p class='note'>These models have the earlier screw holes, from stage {best.stage}. "
+            "Check that they fit before you print them again.</p>"
+        )
+    return f"""<section><h2>Best design so far: {best.id}</h2>
+        <p>Score {best.score.total:.2f} out of 1. Weakest fabric:
+        <b>{escape(best.score.worst_fabric)}</b>.
+        Models: <code>designs/{best.id:04d}/</code></p>{holes}
+        <div class="pair"><figure>{_profile(best)}
+        <figcaption>Both fingertips from the side, slightly apart. Screw holes are not
+        drawn</figcaption></figure>{_parameters(best)}</div>
+        <p class="note">This design won out of {len(ranking)}, judged by
+        {_count(pulls, "pull")} per fabric. Winners picked this way tend to look a
+        little better than they are, so repeat the test before relying on it.</p></section>
+        <section><h2>How design {best.id} holds each fabric</h2>
+        <p class="note">1 means that every pull reached {config.target_force:g} N. Force above
+        that does not make up for a weaker pull.</p>
+        {_fabric_chart(config, best)}{_fabric_table(config, best)}</section>"""
 
 
 def _summary(lab: Lab, ranking: list[Result]) -> str:
@@ -71,7 +89,7 @@ def _parameters(result: Result) -> str:
     return f"<table><tr><th>shape</th><td>{escape(result.template)}</td></tr>{rows}</table>"
 
 
-def _profile(config: Config, result: Result, lab: Lab) -> str:
+def _profile(result: Result) -> str:
     design = result.design
     half, gap = design["length"] / 2, 2.0
     x = np.linspace(-half, half, 601)
@@ -98,36 +116,26 @@ def _held(config: Config, forces: list[float]) -> int:
 
 
 def _fabric_chart(config: Config, best: Result) -> str:
-    means = {fabric: sum(forces) / len(forces) for fabric, forces in best.pulls.items()}
-    row, left, width, top = 34, 170, 520, 26
-    limit = max(config.target_force, *means.values()) * 1.12
-    height = top + row * len(means)
-    scale = width / limit
+    row, left, width = 34, 170, 520
     parts = []
-    for index, (fabric, mean) in enumerate(means.items()):
-        y = top + index * row + 8
-        length = max(mean * scale, 1)
+    for index, (fabric, value) in enumerate(best.score.per_fabric.items()):
+        y, forces = index * row + 8, best.pulls[fabric]
+        length = max(value * width, 1)
         r = min(4, length / 2)
         label = fabric if len(fabric) <= 22 else fabric[:21] + "…"
-        tip = (
-            f"{fabric}: {mean:.1f} N on average, "
-            f"held {_held(config, best.pulls[fabric])} of {len(best.pulls[fabric])} pulls"
-        )
+        tip = f"{fabric}: {value:.2f}, held {_held(config, forces)} of {len(forces)} pulls"
         parts.append(
             f'<text x="{left - 10}" y="{y + 13}" text-anchor="end">{escape(label)}</text>'
             f'<path class="bar" data-tip="{escape(tip)}" d="M{left} {y}h{length - r:.1f}'
             f"a{r:.1f} {r:.1f} 0 0 1 {r:.1f} {r:.1f}v{18 - 2 * r:.1f}"
             f'a{r:.1f} {r:.1f} 0 0 1 -{r:.1f} {r:.1f}H{left}z"/>'
-            f'<text class="value" x="{left + length + 6:.1f}" y="{y + 13}">{mean:.0f} N</text>'
+            f'<text class="value" x="{left + length + 6:.1f}" y="{y + 13}">{value:.2f}</text>'
         )
-    target = left + config.target_force * scale
+    height = row * len(parts)
     return (
-        f'<svg viewBox="0 0 {left + width + 50} {height + 6}" role="img" '
-        f'aria-label="Average held force per fabric">{"".join(parts)}'
-        f'<line class="axis" x1="{left}" x2="{left}" y1="{top}" y2="{height}"/>'
-        f'<line class="target" x1="{target:.1f}" x2="{target:.1f}" y1="{top - 4}" y2="{height}"/>'
-        f'<text x="{target:.1f}" y="{top - 10}" text-anchor="middle">'
-        f"target {config.target_force:g} N</text></svg>"
+        f'<div class="scroll"><svg viewBox="0 0 {left + width + 50} {height + 6}" role="img" '
+        f'aria-label="Score of each fabric">{"".join(parts)}'
+        f'<line class="axis" x1="{left}" x2="{left}" y1="0" y2="{height}"/></svg></div>'
     )
 
 
@@ -210,14 +218,14 @@ def _progress_chart(ranking: list[Result]) -> str:
     return (
         '<p class="legend"><span class="dot"></span>score of each design'
         '<span class="line"></span>best so far</p>'
-        f'<svg viewBox="0 0 {left + width + 40} {bottom + 40}" role="img" '
+        f'<div class="scroll"><svg viewBox="0 0 {left + width + 40} {bottom + 40}" role="img" '
         f'aria-label="Score of each design and the best score so far">{grid}{stages}'
         f'{dots}<path class="best" d="{path}"/>'
         f'<text class="value" x="{left + width + 5}" y="{py(best) + 4:.1f}">{best:.2f}</text>'
         f'<text x="{px(1):.1f}" y="{bottom + 18}" text-anchor="middle">1</text>'
         f'<text x="{px(last):.1f}" y="{bottom + 18}" text-anchor="middle">{last}</text>'
         f'<text x="{left + width / 2}" y="{bottom + 34}" text-anchor="middle">design number</text>'
-        "</svg>"
+        "</svg></div>"
     )
 
 
@@ -229,7 +237,9 @@ def _history(lab: Lab) -> str:
 
     def flush(time: str) -> None:
         if proposed[0]:
-            text = f"Proposed {_count(proposed[0], 'design')} in {_count(proposed[1], 'batch', 'es')}"
+            text = (
+                f"Proposed {_count(proposed[0], 'design')} in {_count(proposed[1], 'batch', 'es')}"
+            )
             rows.append((time, "program", text))
             proposed[:] = [0, 0]
 
@@ -242,7 +252,7 @@ def _history(lab: Lab) -> str:
             flush(time)
             stage += 1
             settings = _flat(event["config"])
-            text = f"Started stage {stage}: {event['note']}"
+            text = f"Started stage {stage}" + (f": {event['note']}" if event["note"] else "")
             if previous is not None:
                 text += f" ({_difference(previous, settings)})"
             previous = settings
@@ -252,6 +262,10 @@ def _history(lab: Lab) -> str:
             rows.append(
                 (event["time"], "human", f"Design {event['design']} failed: {event['reason']}")
             )
+        elif event["type"] == "failure_withdrawn":
+            flush(time)
+            text = f"Design {event['design']} is no longer marked as failed"
+            rows.append((event["time"], "human", text))
         time = event["time"]
     flush(time)
     body = "".join(
@@ -266,7 +280,7 @@ def _history(lab: Lab) -> str:
 
 
 def _flat(value: Any, prefix: str = "") -> dict[str, Any]:
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or not value:
         return {prefix: value}
     flat: dict[str, Any] = {}
     for key, inner in value.items():
@@ -277,11 +291,13 @@ def _flat(value: Any, prefix: str = "") -> dict[str, Any]:
 def _difference(old: dict[str, Any], new: dict[str, Any]) -> str:
     changes = []
     for key in dict.fromkeys([*old, *new]):
-        if old.get(key) != new.get(key) or (key in old) != (key in new):
-            name = key.removeprefix("shape.parameters.")
-            before = old[key] if key in old else "absent"
-            after = new[key] if key in new else "removed"
-            changes.append(f"{name}: {before} → {after}")
+        name = key.removeprefix("shape.parameters.").removeprefix("fabrics.")
+        if key not in new:
+            changes.append(f"{name} removed")
+        elif key not in old:
+            changes.append(f"{name} added" + (f": {new[key]}" if new[key] else ""))
+        elif old[key] != new[key]:
+            changes.append(f"{name}: {old[key]} → {new[key]}")
     return "; ".join(changes)
 
 
@@ -301,12 +317,12 @@ section { background: var(--surface); border-radius: 12px; padding: 20px; margin
   margin: 16px 0 0; border-radius: 4px; }
 svg { width: 100%; height: auto; display: block; } svg text { fill: var(--muted); font-size: 12px;
   font-variant-numeric: tabular-nums; } svg .value { fill: var(--ink); }
+.scroll > svg { min-width: 560px; }
 .pair { display: flex; flex-wrap: wrap; gap: 24px; align-items: center; margin: 12px 0; }
 figure { flex: 1 1 320px; margin: 0; } .profile { max-height: 260px; }
 .profile polygon { fill: var(--series); }
 .bar { fill: var(--series); } .axis { stroke: var(--axis); } .grid { stroke: var(--grid); }
-.stage { stroke: var(--axis); } .target { stroke: var(--muted); stroke-width: 1.5;
-  stroke-dasharray: 6 4; }
+.stage { stroke: var(--axis); }
 circle { fill: var(--rest); stroke: var(--surface); stroke-width: 2; }
 .best { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round;
   pointer-events: none; }
@@ -316,7 +332,8 @@ circle { fill: var(--rest); stroke: var(--surface); stroke-width: 2; }
 .legend .line { width: 18px; height: 2px; background: var(--series); margin-left: 18px; }
 table { border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 14px; }
 th, td { text-align: left; padding: 6px 16px 6px 0; border-bottom: 1px solid var(--grid);
-  vertical-align: top; font-weight: 400; overflow-wrap: anywhere; }
+  vertical-align: top; font-weight: 400; }
+td { overflow-wrap: break-word; }
 thead { color: var(--muted); } .wide { min-width: 260px; } .scroll { overflow-x: auto; }
 section > table, .scroll > table { width: 100%; }
 .weak { white-space: nowrap; color: var(--muted); font-size: 12px; }

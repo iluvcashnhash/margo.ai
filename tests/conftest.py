@@ -32,3 +32,9 @@ BASE = {
 @pytest.fixture
 def raw():
     return copy.deepcopy(BASE)
+
+
+@pytest.fixture(autouse=True)
+def decimal_point(monkeypatch):
+    """The sheet format follows the system language; tests must not."""
+    monkeypatch.setattr("margo_ai.lab._decimal_comma", lambda: False)

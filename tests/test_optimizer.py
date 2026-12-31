@@ -3,7 +3,7 @@ import pytest
 
 from margo_ai import shapes
 from margo_ai.config import Config
-from margo_ai.optimizer import SpaceExhausted, propose
+from margo_ai.optimizer import SpaceExhausted, _Model, propose
 from margo_ai.scoring import score
 from margo_ai.simulator import expected_force
 
@@ -59,3 +59,15 @@ def test_equal_scores_do_not_break_the_model(raw):
     config = Config.from_dict(raw)
     observed = [(d, 0.0) for d in config.sample(60, np.random.default_rng(0))[:12]]
     assert len(propose(config, observed, [], 4, np.random.default_rng(0))) == 4
+
+
+def test_repeated_measurements_make_the_model_certain(raw):
+    """Noise of a single pull must not look like something worth exploring."""
+    config = Config.from_dict(raw)
+    design = config.sample(20, np.random.default_rng(0))[0]
+    rng = np.random.default_rng(1)
+    others = config.sample(30, rng)[:12]
+    observed = [(d, truth(config, d) + rng.normal(0, 0.05)) for d in others + [design] * 40]
+    model = _Model(config, observed)
+    _, spread = model.predict([design], [])
+    assert spread[0] < 0.5 * np.sqrt(model.kernel.k2.noise_level)

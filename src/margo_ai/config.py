@@ -135,7 +135,9 @@ def load_config(path: Path) -> Config:
         raise ConfigError(f"{path} is not UTF-8 text") from None
     try:
         raw = yaml.load(text, Loader=_StrictLoader)
-    except yaml.YAMLError as error:
+    except ConfigError:
+        raise
+    except (yaml.YAMLError, ValueError) as error:  # ValueError: a date like 2026-13-45.
         raise ConfigError(f"{path} is not valid YAML: {error}") from None
     return Config.from_dict(raw)
 
@@ -220,7 +222,10 @@ def _shape(raw: Any) -> tuple[str, dict[str, float], dict[str, tuple[float, floa
 
 def _fabrics(raw: Any, tester: str) -> dict[str, dict[str, float]]:
     if isinstance(raw, list):
-        names = [str(name).strip() for name in raw]
+        for name in raw:
+            if not isinstance(name, str):
+                raise ConfigError(f"fabrics: {name!r} is not a name; put it in quotes")
+        names = [name.strip() for name in raw]
         if len(set(names)) != len(names):
             raise ConfigError("fabrics lists the same name twice")
         raw = dict.fromkeys(names)

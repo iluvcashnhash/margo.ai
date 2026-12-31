@@ -40,10 +40,10 @@ uv run margo init gripper --tester manual
 2. `uv run margo suggest gripper` writes a batch of models to `gripper/designs/` and a result sheet to `gripper/sheets/`.
 3. Print each pair, `finger_a.stl` and `finger_b.stl`. The models already stand on their side, so the grip profile needs no supports.
 4. Mount the pair, clamp the fabric and pull it with a force gauge or a luggage scale. In the sheet, write the highest force each pull held, in newtons (1 kgf ≈ 9.8 N).
-5. `uv run margo record gripper` imports the sheet. You can import a half-filled sheet, or correct a value and import it again.
+5. `uv run margo record gripper` imports the sheet. You can import a half-filled sheet, or correct a value and import it again. Commas or semicolons between columns both work; if your spreadsheet shows everything in one column, open the sheet through Data > From Text/CSV.
 6. Go back to step 2.
 
-If a print breaks, run `uv run margo fail gripper 7 "teeth broke off"`. The design scores zero and the search learns from it.
+If a print breaks, run `uv run margo fail gripper 7 "teeth broke off"`. The design scores zero and the search learns from it. `uv run margo unfail gripper 7` takes it back.
 
 Pulling fabric by hand can end with a sudden slip. Clamp the gripper down, pull away from your face and stay within the load your gripper allows.
 

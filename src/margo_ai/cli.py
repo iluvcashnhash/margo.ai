@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -82,6 +83,10 @@ def _complain(message: str) -> int:
     return 2
 
 
+def _quoted(folder: Path) -> str:
+    return shlex.quote(str(folder))
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="margo", description="Design, print, test and improve gripper fingertips."
@@ -107,6 +112,8 @@ def _parser() -> argparse.ArgumentParser:
     fail = command("fail", _fail, "mark a design that could not be printed or tested")
     fail.add_argument("design", type=int)
     fail.add_argument("reason")
+    unfail = command("unfail", _unfail, "take back a mistaken 'fail'")
+    unfail.add_argument("design", type=int)
     revise = command("revise", _revise, f"continue with an edited {EXPERIMENT}")
     revise.add_argument("reason", help="why you changed it; goes into the history")
     command("status", _status, "show progress and the best designs")
@@ -128,7 +135,7 @@ def _init(args) -> None:
     )
     path.write_text(text, encoding="utf-8")
     step = "run" if args.tester == "simulator" else "suggest"
-    print(f"Created {path}\nEdit it, then: margo {step} {args.folder}")
+    print(f"Created {path}\nEdit it, then: margo {step} {_quoted(args.folder)}")
 
 
 def _run(args) -> None:
@@ -157,8 +164,8 @@ def _suggest(args) -> None:
     else:
         print(f"The current batch is not finished. Still waiting for designs {ids}.")
     print(f"Write the highest force each pull held, in newtons, into {path}")
-    print(f"Then: margo record {args.folder}")
-    print(f'If a print fails: margo fail {args.folder} NUMBER "reason"')
+    print(f"Then: margo record {_quoted(args.folder)}")
+    print(f'If a print fails: margo fail {_quoted(args.folder)} NUMBER "reason"')
 
 
 def _record(args) -> None:
@@ -169,16 +176,40 @@ def _record(args) -> None:
         print(f"There are no filled rows in {sheet}")
         return
     print(f"Added {result.added}, corrected {result.corrected}, unchanged {result.unchanged}.")
+    if result.cleared:
+        print(f"{result.cleared} empty cells already had a recorded force; it was kept.")
     if result.missing:
         pulls = "pull" if result.missing == 1 else "pulls"
         print(f"{result.missing} {pulls} still missing in this batch.")
     else:
-        print(f"Batch complete. Next: margo suggest {args.folder}")
+        print(f"Batch complete. Next: margo suggest {_quoted(args.folder)}")
 
 
 def _fail(args) -> None:
     Lab(args.folder).fail(args.design, args.reason)
-    print(f"Design {args.design} is marked as failed and scores zero.")
+    undo = f"margo unfail {_quoted(args.folder)} {args.design}"
+    print(f"Design {args.design} is marked as failed and scores zero. To take it back: {undo}")
+
+
+def _unfail(args) -> None:
+    Lab(args.folder).unfail(args.design)
+    print(f"Design {args.design} is no longer marked as failed.")
+
+
+def _waiting(designs) -> str:
+    ids = ", ".join(str(tested.id) for tested in designs)
+    return f"results of design{'' if len(designs) == 1 else 's'} {ids}"
+
+
+def _print_left_behind(lab: Lab) -> None:
+    batches: dict[int, list] = {}
+    for tested in lab.left_behind():
+        batches.setdefault(tested.batch, []).append(tested)
+    for batch, designs in batches.items():
+        print(
+            f"Unfinished from an earlier stage: {_waiting(designs)}. "
+            f"You can still record them from {lab.sheet(batch)}"
+        )
 
 
 def _revise(args) -> None:
@@ -188,6 +219,7 @@ def _revise(args) -> None:
         f"Stage {len(lab.stages)} started. "
         f"{len(lab.learned())} earlier results still apply to the new search."
     )
+    _print_left_behind(lab)
 
 
 def _status(args) -> None:
@@ -195,15 +227,19 @@ def _status(args) -> None:
     ranking = lab.ranking()
     print(f"\n{lab.active.name}: stage {max(len(lab.stages), 1)}, {len(lab.tested)} designs")
     if lab.edited:
-        print(f'{EXPERIMENT} was edited; run: margo revise {args.folder} "reason"')
+        print(f'{EXPERIMENT} was edited; run: margo revise {_quoted(args.folder)} "reason"')
     if lab.stages and lab.pending():
-        print(f"Waiting for results of designs {', '.join(str(t.id) for t in lab.pending())}")
+        print(f"Waiting for {_waiting(lab.pending())}")
+    if lab.stages:
+        _print_left_behind(lab)
     for result in ranking[:3]:
         shape = ", ".join(f"{name} {result.design[name]:g}" for name in result.design)
-        print(
-            f"  design {result.id}: score {result.score.total:.2f}, "
-            f"weakest {result.score.worst_fabric} ({result.score.worst:.2f}); {shape}"
+        state = (
+            f"weakest {result.score.worst_fabric} ({result.score.worst:.2f})"
+            if result.failed is None
+            else f"failed: {result.failed}"
         )
+        print(f"  design {result.id}: score {result.score.total:.2f}, {state}; {shape}")
     if not ranking:
         print("No results under the current test conditions yet.")
     elif lab.active.tester == "simulator":

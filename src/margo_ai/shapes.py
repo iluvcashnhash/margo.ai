@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from manifold3d import CrossSection, Manifold, OpType
+from manifold3d import CrossSection, Manifold
 
 COMMON = ("width", "length", "base", "edge_radius", "depth", "pitch")
 TEMPLATES: dict[str, tuple[str, ...]] = {
@@ -29,6 +29,7 @@ FINGERS = ("finger_a", "finger_b")
 MIN_FEATURE = 0.4  # One line of a common 0.4 mm nozzle.
 MAX_STEEPNESS = 3.0  # Tooth height over flank width; steeper teeth snap off.
 MIN_WALL = 1.0
+MIN_DEPTH = 0.1
 _STEP = 0.1  # Sampling distance along the wave.
 
 
@@ -47,12 +48,19 @@ def problems(template: str, params: dict[str, float], mount: dict[str, float] | 
     if found:
         return found
 
-    length, base = params["length"], params["base"]
-    depth, pitch = params["depth"], params["pitch"]
+    length, width, base = params["length"], params["width"], params["base"]
+    depth, pitch, radius = params["depth"], params["pitch"], params["edge_radius"]
+    for name, value in (("base", base), ("width", width)):
+        if value < MIN_WALL:
+            found.append(f"{name} is thinner than {MIN_WALL} mm")
+    if depth < MIN_DEPTH:
+        found.append(f"depth is under {MIN_DEPTH} mm and would vanish in print")
+    if pitch < 2 * MIN_FEATURE:
+        found.append(f"pitch is under {2 * MIN_FEATURE} mm, too fine to print")
     if pitch > length / 2:
         found.append("pitch leaves fewer than two teeth on the fingertip")
-    if params["edge_radius"] > min(length / 2, base):
-        found.append("edge_radius is larger than the fingertip allows")
+    if radius > 0 and radius > min(length / 2, base - MIN_WALL):
+        found.append(f"edge_radius leaves less than {MIN_WALL} mm at the ends")
     if template == "ridges":
         crest = params["crest"]
         if crest < MIN_FEATURE:
@@ -61,19 +69,32 @@ def problems(template: str, params: dict[str, float], mount: dict[str, float] | 
             found.append("crest leaves no room between the teeth")
         elif depth / ((pitch - crest) / 2) > MAX_STEEPNESS:
             found.append("teeth are too steep and would snap off")
-    elif pitch**2 / (2 * math.pi**2 * depth) < MIN_FEATURE:
-        found.append(f"wave crests are too sharp (radius under {MIN_FEATURE} mm)")
-    if mount:
-        diameter = mount["hole_diameter"]
-        if mount["hole_depth"] > base - MIN_WALL:
-            found.append(f"hole_depth needs {MIN_WALL} mm of material left in the base")
-        if mount["hole_spacing"] + diameter + 2 * MIN_WALL > length:
-            found.append("hole_spacing does not fit the fingertip length")
-        if mount["hole_spacing"] < diameter + MIN_WALL:
-            found.append("hole_spacing makes the holes overlap")
-        if diameter + 2 * MIN_WALL > params["width"]:
-            found.append("hole_diameter does not fit the fingertip width")
+    else:
+        if pitch**2 / (2 * math.pi**2 * depth) < MIN_FEATURE:
+            found.append(f"wave crests are too sharp (radius under {MIN_FEATURE} mm)")
+        if math.pi * depth / pitch > MAX_STEEPNESS:
+            found.append("waves are too steep and would snap off")
+    if found or not mount:
+        return found
+
+    diameter, spacing = mount["hole_diameter"], mount["hole_spacing"]
+    if spacing < diameter + MIN_WALL:
+        found.append("hole_spacing makes the holes overlap")
+    if diameter + 2 * MIN_WALL > width:
+        found.append("hole_diameter does not fit the fingertip width")
+    # Distance from the fingertip end to the outer wall of the hole.
+    margin = (length - spacing - diameter) / 2 - MIN_WALL
+    if margin < 0:
+        found.append("hole_spacing does not fit the fingertip length")
+    elif mount["hole_depth"] > base - _rounding(np.array(margin), radius) - MIN_WALL:
+        found.append(f"hole_depth leaves less than {MIN_WALL} mm of material above the hole")
     return found
+
+
+def _rounding(from_end: np.ndarray, radius: float) -> np.ndarray:
+    """How much a rounded end lowers the grip face at a distance from that end."""
+    inside = np.clip(radius - from_end, 0, radius)
+    return radius - np.sqrt(radius**2 - inside**2)
 
 
 def surface(template: str, params: dict[str, float], x: np.ndarray, finger: str) -> np.ndarray:
@@ -81,21 +102,29 @@ def surface(template: str, params: dict[str, float], x: np.ndarray, finger: str)
     base, depth, pitch = params["base"], params["depth"], params["pitch"]
     if template == "waves":
         sign = 1 if finger == "finger_a" else -1
-        return base + depth / 2 * (1 + sign * np.cos(2 * np.pi * x / pitch))
-    from_crest = np.abs((x + pitch / 2) % pitch - pitch / 2)
-    flank = (pitch - params["crest"]) / 2
-    return base + depth * (1 - np.clip((from_crest - params["crest"] / 2) / flank, 0, 1))
+        teeth = depth / 2 * (1 + sign * np.cos(2 * np.pi * x / pitch))
+    else:
+        from_crest = np.abs((x + pitch / 2) % pitch - pitch / 2)
+        flank = (pitch - params["crest"]) / 2
+        teeth = depth * (1 - np.clip((from_crest - params["crest"] / 2) / flank, 0, 1))
+    from_end = params["length"] / 2 - np.abs(x)
+    return base + teeth - _rounding(from_end, params["edge_radius"])
 
 
 def _sample_positions(template: str, params: dict[str, float]) -> np.ndarray:
-    half = params["length"] / 2
+    half, pitch = params["length"] / 2, params["pitch"]
     if template == "waves":
-        return np.linspace(-half, half, math.ceil(params["length"] / _STEP) + 1)
-    pitch, crest = params["pitch"], params["crest"]
-    centres = np.arange(-math.ceil(half / pitch) - 1, math.ceil(half / pitch) + 2) * pitch
-    corners = np.concatenate([centres - crest / 2, centres + crest / 2, centres + pitch / 2])
-    inside = corners[np.abs(corners) < half - 1e-6]
-    return np.unique(np.concatenate([[-half], inside, [half]]))
+        points = np.linspace(-half, half, math.ceil(params["length"] / _STEP) + 1)
+    else:
+        crest = params["crest"]
+        count = math.ceil(half / pitch) + 1
+        centres = np.arange(-count, count + 1) * pitch
+        points = np.concatenate([centres - crest / 2, centres + crest / 2, centres + pitch / 2])
+    # Equal angles along the arc keep the rounded ends smooth.
+    arc = params["edge_radius"] * (1 - np.cos(np.linspace(0, np.pi / 2, 17)))
+    points = np.concatenate([points, -half + arc, half - arc])
+    points = np.unique(np.round(points[np.abs(points) < half - 1e-3], 4))
+    return np.concatenate([[-half], points, [half]])
 
 
 def build(
@@ -114,21 +143,6 @@ def _build_one(template, params, mount, finger) -> Mesh:
     y = surface(template, params, x, finger)
     outline = np.vstack([[-half, 0], [half, 0], np.column_stack([x, y])[::-1]])
     profile = CrossSection([outline])
-
-    radius = params["edge_radius"]
-    if radius > 0:
-        # Rounds the two grip-side corners; the mounting face stays square.
-        top, inner = params["base"] + params["depth"], half - radius
-        rounded = CrossSection.batch_boolean(
-            [
-                CrossSection.square((2 * half, top - radius + 1)).translate((-half, -1)),
-                CrossSection.square((2 * inner, top + 1)).translate((-inner, -1)),
-                CrossSection.circle(radius, 48).translate((-inner, top - radius)),
-                CrossSection.circle(radius, 48).translate((inner, top - radius)),
-            ],
-            OpType.Add,
-        )
-        profile = profile ^ rounded
 
     solid = Manifold.extrude(profile, width)
     if mount:

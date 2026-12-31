@@ -42,6 +42,8 @@ def put(path, value):
         (put("shape.template", "spikes"), "spikes"),
         (put("fabrics", {}), "fabrics"),
         (put("fabrics", ["a", "a"]), "fabrics"),
+        (put("fabrics", [{"denim": {"friction": 0.2}}]), "quotes"),
+        (put("fabrics", ["a", None]), "quotes"),
         (put("fabrics.towel", {"friction": 0.4}), "towel"),
         (put("tester", "robot"), "tester"),
         (put("test.repeats", 0), "repeats"),
@@ -69,6 +71,9 @@ def test_load_reports_bad_files(tmp_path, raw):
     with pytest.raises(ConfigError, match="not found"):
         load_config(path)
     path.write_text("a: [1", encoding="utf-8")
+    with pytest.raises(ConfigError, match="YAML"):
+        load_config(path)
+    path.write_text("name: 2026-13-45", encoding="utf-8")
     with pytest.raises(ConfigError, match="YAML"):
         load_config(path)
     path.write_text(yaml.safe_dump(raw) + "\nseed: 2\n", encoding="utf-8")

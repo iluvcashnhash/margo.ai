@@ -107,15 +107,24 @@ class _Model:
 
     def best(self, pool: list[Design], assumed: list[Design]) -> Design:
         """The design with the highest expected improvement."""
-        gp = GaussianProcessRegressor(self.kernel, optimizer=None).fit(self.x, self.y)
-        if assumed:
-            extra = _unit(self.config, assumed)
-            x = np.vstack([self.x, extra])
-            y = np.concatenate([self.y, gp.predict(extra)])
-            gp = GaussianProcessRegressor(self.kernel, optimizer=None).fit(x, y)
         # Compare with the smoothed best score, not the luckiest noisy one.
-        target = gp.predict(self.x).max() + _EXPLORE
-        mean, spread = gp.predict(_unit(self.config, pool), return_std=True)
-        spread = np.maximum(spread, 1e-9)
+        target = self._fit(assumed).predict(self.x).max() + _EXPLORE
+        mean, spread = self.predict(pool, assumed)
         z = (mean - target) / spread
         return pool[int((spread * (z * norm.cdf(z) + norm.pdf(z))).argmax())]
+
+    def predict(self, designs: list[Design], assumed: list[Design]) -> tuple:
+        """Expected score and its uncertainty, both in standardised units."""
+        x = _unit(self.config, designs)
+        mean, spread = self._fit(assumed).predict(x, return_std=True)
+        # Leave out the noise of a single pull: repeating a test does not improve a design.
+        return mean, np.sqrt(np.maximum(spread**2 - self.kernel.k2.noise_level, 1e-12))
+
+    def _fit(self, assumed: list[Design]) -> GaussianProcessRegressor:
+        """The model, taking for granted that `assumed` designs score as predicted."""
+        gp = GaussianProcessRegressor(self.kernel, optimizer=None).fit(self.x, self.y)
+        if not assumed:
+            return gp
+        extra = _unit(self.config, assumed)
+        x, y = np.vstack([self.x, extra]), np.concatenate([self.y, gp.predict(extra)])
+        return GaussianProcessRegressor(self.kernel, optimizer=None).fit(x, y)

@@ -4,6 +4,8 @@ import json
 import pytest
 import yaml
 
+from margo_ai import lab as lab_module
+from margo_ai.journal import JournalError
 from margo_ai.lab import Lab, LabError
 
 
@@ -66,7 +68,9 @@ def test_run_reaches_the_requested_number_and_writes_models(make):
     lab.run(10)
     ranking = lab.ranking()
     assert len(ranking) == 10
-    assert [r.score.total for r in ranking] == sorted((r.score.total for r in ranking), reverse=True)
+    assert [r.score.total for r in ranking] == sorted(
+        (r.score.total for r in ranking), reverse=True
+    )
     assert all((lab.folder / f"designs/{i:04d}/finger_b.stl").exists() for i in range(1, 11))
     lab.run(10)
     assert len(lab.ranking()) == 10
@@ -269,3 +273,96 @@ def test_journal_is_plain_json(make):
     lab.run(4)
     for line in lab.journal.path.read_text(encoding="utf-8").splitlines():
         assert json.loads(line)["type"] in {"stage_started", "batch_proposed", "pulls_recorded"}
+
+
+# Found in review
+
+
+def test_decimal_comma_in_a_comma_sheet_is_refused_not_truncated(manual):
+    path, _ = manual.suggest()
+    text = path.read_text(encoding="utf-8-sig")
+    path.write_text(text.replace("1,towel,1,", "1,towel,1,48,5", 1), encoding="utf-8")
+    with pytest.raises(LabError, match="line 2.*48.5"):
+        manual.record(path)
+
+
+def test_sheet_with_everything_in_one_column_is_explained(manual):
+    path, _ = manual.suggest()
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
+    path.write_text("\n".join(line + ";" for line in lines), encoding="utf-8")
+    with pytest.raises(LabError, match="one column"):
+        manual.record(path)
+
+
+def test_sheet_uses_semicolons_where_the_comma_is_a_decimal_mark(manual, monkeypatch):
+    monkeypatch.setattr(lab_module, "_decimal_comma", lambda: True)
+    path, _ = manual.suggest()
+    text = path.read_text(encoding="utf-8-sig")
+    assert text.startswith("design;fabric;repeat;held_force_n")
+    path.write_text(text.replace("1;towel;1;", "1;towel;1;48,5", 1), encoding="utf-8")
+    assert manual.record(path).added == 1
+    assert manual.tested[1].pulls == {("towel", 1): 48.5}
+
+
+def test_pulls_of_a_broken_design_do_not_block_the_sheet(manual):
+    path, _ = manual.suggest()
+    fill(path, lambda row: 30)
+    manual.fail(2, "teeth broke")
+    assert manual.record(path).added == 8
+    assert {r.id: r.score.total for r in manual.ranking()} == {1: 0.6, 2: 0.0}
+
+
+def test_failure_can_be_withdrawn(manual):
+    path, _ = manual.suggest()
+    fill(path, lambda row: 30)
+    manual.record(path)
+    manual.fail(2, "wrong number")
+    manual.unfail(2)
+    again = Lab(manual.folder)
+    assert [r.failed for r in again.ranking()] == [None, None]
+    with pytest.raises(LabError, match="not marked"):
+        again.unfail(2)
+
+
+def test_unfinished_designs_of_earlier_stages_are_not_forgotten(manual, monkeypatch):
+    manual.suggest()
+    lab = edit(manual, lambda raw: raw.update(batch_size=3))
+    lab.revise("bigger batches")
+    assert [t.id for t in lab.left_behind()] == [1, 2]
+    seen = {}
+
+    def spy(config, observed, pending, count, rng):
+        seen["pending"] = pending
+        return propose(config, observed, pending, count, rng)
+
+    propose = lab_module.propose
+    monkeypatch.setattr(lab_module, "propose", spy)
+    lab.suggest()
+    assert seen["pending"] == [lab.tested[1].design, lab.tested[2].design]
+
+
+def test_journal_with_a_missing_line_is_reported(manual):
+    path, _ = manual.suggest()
+    fill(path, lambda row: 30)
+    manual.record(path)
+    lines = manual.journal.path.read_bytes().splitlines(keepends=True)
+    manual.journal.path.write_bytes(lines[0] + lines[2])
+    with pytest.raises(JournalError, match="line is missing"):
+        Lab(manual.folder)
+
+
+def test_old_sheet_is_not_attached_to_new_designs(manual):
+    path, _ = manual.suggest()
+    fill(path, lambda row: 30)
+    manual.journal.path.unlink()
+    with pytest.raises(LabError, match="batch-001.csv"):
+        Lab(manual.folder).suggest()
+    assert not manual.journal.path.exists()
+
+
+def test_cleared_cells_are_pointed_out(manual):
+    path, _ = manual.suggest()
+    fill(path, lambda row: 30)
+    manual.record(path)
+    fill(path, lambda row: None if row["design"] == "1" else 30)
+    assert manual.record(path).cleared == 4

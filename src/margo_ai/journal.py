@@ -32,8 +32,7 @@ class Journal:
                 events.append(event)
             elif line and number < len(lines):
                 raise JournalError(
-                    f"{self.path} is damaged at line {number}. "
-                    "Restore the file from a backup or remove that line."
+                    f"{self.path} is damaged at line {number}. Restore the file from a backup."
                 )
         return events
 

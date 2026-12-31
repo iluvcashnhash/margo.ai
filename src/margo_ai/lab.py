@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import io
+import locale
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -19,8 +20,8 @@ from pathlib import Path
 import numpy as np
 
 from . import shapes
-from .config import Config, load_config
-from .journal import Journal
+from .config import Config, ConfigError, load_config
+from .journal import Journal, JournalError
 from .optimizer import Design, propose
 from .scoring import Score, score
 from .simulator import simulate_pull
@@ -87,6 +88,7 @@ class RecordResult:
     added: int
     corrected: int
     unchanged: int
+    cleared: int  # Empty cells whose recorded value was kept.
     missing: int
 
 
@@ -99,7 +101,13 @@ class Lab:
         self.tested: dict[int, Tested] = {}
         self.batches = 0
         for event in self.journal.read():
-            self._apply(event)
+            try:
+                self._apply(event)
+            except (KeyError, IndexError, TypeError, ConfigError) as error:
+                raise JournalError(
+                    f"{self.journal.path} does not add up, probably because a line is missing "
+                    f"({event['type']}: {error}). Restore the file from a backup."
+                ) from None
 
     # What is known
 
@@ -120,6 +128,8 @@ class Lab:
                 self.tested[pull["design"]].pulls[key] = pull["force"]
         elif event["type"] == "design_failed":
             self.tested[event["design"]].failed = event["reason"]
+        elif event["type"] == "failure_withdrawn":
+            self.tested[event["design"]].failed = None
 
     @property
     def active(self) -> Config:
@@ -133,6 +143,14 @@ class Lab:
 
     def pending(self) -> list[Tested]:
         return [t for t in self.tested.values() if t.missing and t.stage is self.stages[-1]]
+
+    def left_behind(self) -> list[Tested]:
+        """Designs of earlier stages that were handed out for manual tests and never finished."""
+        return [
+            t
+            for t in self.tested.values()
+            if t.missing and t.stage is not self.stages[-1] and t.stage.config.tester == "manual"
+        ]
 
     def _comparable(self) -> list[Tested]:
         """Finished designs tested the way the current stage tests them."""
@@ -158,13 +176,15 @@ class Lab:
 
     def learned(self) -> list[tuple[Design, float]]:
         """Earlier results the optimizer may use for the current shape."""
-        config = self.active
         return [
-            (t.design, self._score(t).total)
-            for t in self._comparable()
-            if t.stage.config.template == config.template
-            and all(t.design[name] == value for name, value in config.fixed.items())
+            (t.design, self._score(t).total) for t in self._comparable() if self._same_search(t)
         ]
+
+    def _same_search(self, tested: Tested) -> bool:
+        config = self.active
+        return tested.stage.config.template == config.template and all(
+            tested.design[name] == value for name, value in config.fixed.items()
+        )
 
     def _score(self, tested: Tested) -> Score:
         config = self.active
@@ -200,9 +220,15 @@ class Lab:
         self._require_current_file()
         new = not (self.stages and self.pending())
         if new:
+            stale = self.sheet(self.batches + 1)
+            if stale.exists():
+                raise LabError(
+                    f"{stale} already exists but belongs to no batch in the journal. "
+                    "Move it away so that old results are not taken for new ones"
+                )
             self._propose(self.config.batch_size)
         batch = self.pending()[0].batch
-        path = self._sheet(batch)
+        path = self.sheet(batch)
         if not path.exists():
             self._write_sheet(path, [t for t in self.tested.values() if t.batch == batch])
         return path, new
@@ -213,7 +239,7 @@ class Lab:
             if self.active.tester == "simulator":
                 raise LabError("this experiment uses the simulator, so there is nothing to record")
             raise LabError("no designs were suggested yet; start with 'margo suggest'")
-        entries = _read_sheet(Path(sheet))
+        entries, empty = _read_sheet(Path(sheet))
         seen: set[tuple[int, str, int]] = set()
         pulls, added, corrected, unchanged = [], 0, 0, 0
         for line, number, fabric, repeat, force in entries:
@@ -233,8 +259,6 @@ class Lab:
             if before == force:
                 unchanged += 1
                 continue
-            if tested.failed is not None:
-                raise LabError(f"line {line}: design {number} was marked as failed")
             added += before is None
             corrected += before is not None
             pulls.append(_pull(number, fabric, repeat, force))
@@ -242,7 +266,12 @@ class Lab:
             self._write("human", "pulls_recorded", source=Path(sheet).name, pulls=pulls)
         batches = {self.tested[number].batch for number, _, _ in seen}
         missing = sum(t.missing for t in self.tested.values() if t.batch in batches)
-        return RecordResult(added, corrected, unchanged, missing)
+        cleared = sum(
+            (fabric, repeat) in self.tested[number].pulls
+            for number, fabric, repeat in empty
+            if number in self.tested
+        )
+        return RecordResult(added, corrected, unchanged, cleared, missing)
 
     def fail(self, number: int, reason: str) -> None:
         """Mark a design that could not be printed or tested. It scores zero."""
@@ -256,6 +285,13 @@ class Lab:
         if not reason.strip():
             raise LabError("say why the design failed")
         self._write("human", "design_failed", design=number, reason=reason.strip())
+
+    def unfail(self, number: int) -> None:
+        """Take back `fail`. Pulls recorded for the design count again."""
+        tested = self.tested.get(number)
+        if tested is None or tested.failed is None:
+            raise LabError(f"design {number} is not marked as failed")
+        self._write("human", "failure_withdrawn", design=number)
 
     def revise(self, note: str) -> None:
         """Start a new stage with the edited experiment file."""
@@ -289,13 +325,18 @@ class Lab:
 
     def _propose(self, limit: int) -> None:
         if not self.stages:
-            self._start_stage("first stage")
+            self._start_stage("")
         config = self.active
         rng = np.random.default_rng([config.seed, len(self.tested)])
         count = min(limit, config.batch_size)
-        designs = propose(config, self.learned(), [], count, rng)
+        waiting = [
+            t.design
+            for t in self.left_behind()
+            if self._same_search(t) and _conditions(t.stage.config) == _conditions(config)
+        ]
+        designs = propose(config, self.learned(), waiting, count, rng)
         entries = []
-        for number, design in enumerate(designs, start=len(self.tested) + 1):
+        for number, design in enumerate(designs, start=max(self.tested, default=0) + 1):
             folder = self.folder / "designs" / f"{number:04d}"
             folder.mkdir(parents=True, exist_ok=True)
             for finger, mesh in shapes.build(config.template, design, config.mount).items():
@@ -305,16 +346,16 @@ class Lab:
         self._write("program", "batch_proposed", batch=self.batches + 1, designs=entries)
 
     def latest_sheet(self) -> Path:
-        return self._sheet(self.batches)
+        return self.sheet(self.batches)
 
-    def _sheet(self, batch: int) -> Path:
+    def sheet(self, batch: int) -> Path:
         return self.folder / "sheets" / f"batch-{batch:03d}.csv"
 
     def _write_sheet(self, path: Path, batch: list[Tested]) -> None:
         path.parent.mkdir(exist_ok=True)
         # The byte order mark makes Excel read non-English fabric names correctly.
         with path.open("w", encoding="utf-8-sig", newline="") as file:
-            writer = csv.writer(file)
+            writer = csv.writer(file, delimiter=";" if _decimal_comma() else ",")
             writer.writerow(COLUMNS)
             for tested in batch:
                 for fabric, repeat in tested.expected if tested.failed is None else []:
@@ -332,8 +373,22 @@ def _pull(design: int, fabric: str, repeat: int, force: float) -> dict:
     return {"design": design, "fabric": fabric, "repeat": repeat, "force": force}
 
 
-def _read_sheet(path: Path) -> list[tuple[int, int, str, int, float]]:
-    """Filled rows as (line, design, fabric, repeat, force)."""
+def _decimal_comma() -> bool:
+    """Whether spreadsheets here write 48,5 and therefore separate columns with semicolons."""
+    before = locale.setlocale(locale.LC_NUMERIC)
+    try:
+        locale.setlocale(locale.LC_NUMERIC, "")
+        return locale.localeconv()["decimal_point"] == ","
+    except locale.Error:
+        return False
+    finally:
+        locale.setlocale(locale.LC_NUMERIC, before)
+
+
+def _read_sheet(
+    path: Path,
+) -> tuple[list[tuple[int, int, str, int, float]], list[tuple[int, str, int]]]:
+    """Rows with a force, as (line, design, fabric, repeat, force), and rows without one."""
     try:
         text = path.read_bytes().decode("utf-8-sig")
     except FileNotFoundError:
@@ -344,14 +399,28 @@ def _read_sheet(path: Path) -> list[tuple[int, int, str, int, float]]:
     delimiter = max(",;\t", key=header.count)
     reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter)
     absent = [name for name in COLUMNS if name not in (reader.fieldnames or [])]
+    if absent and all(name in header for name in COLUMNS):
+        raise LabError(
+            f"{path.name} was saved with everything in one column. In your spreadsheet use "
+            "Data > From Text/CSV with a comma as the separator, or edit it as plain text"
+        )
     if absent:
         raise LabError(f"{path.name} lacks the column {', '.join(absent)}")
-    entries = []
+    entries, empty = [], []
     for row in reader:
-        written = (row["held_force_n"] or "").strip()
-        if not written:
-            continue
         line = reader.line_num
+        written = (row["held_force_n"] or "").strip()
+        extra = [cell for cell in row.get(None, []) if cell.strip()]
+        if extra:
+            raise LabError(
+                f"line {line}: too many columns. If {written},{extra[0]} is one number, "
+                f"write it as {written}.{extra[0]}"
+            )
+        if not written:
+            if (row["design"] or "").isdigit() and (row["repeat"] or "").isdigit():
+                fabric = (row["fabric"] or "").strip()
+                empty.append((int(row["design"]), fabric, int(row["repeat"])))
+            continue
         try:
             force = float(written.replace(",", "."))
         except ValueError:
@@ -363,4 +432,4 @@ def _read_sheet(path: Path) -> list[tuple[int, int, str, int, float]]:
         except ValueError:
             raise LabError(f"line {line}: design and repeat must be whole numbers") from None
         entries.append((line, design, (row["fabric"] or "").strip(), repeat, force))
-    return entries
+    return entries, empty
