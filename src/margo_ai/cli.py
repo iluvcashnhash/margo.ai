@@ -1,0 +1,217 @@
+"""The margo command."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import shapes
+from .config import TESTERS, ConfigError
+from .journal import JournalError
+from .lab import EXPERIMENT, Lab, LabError
+from .optimizer import SpaceExhausted
+from .report import SIMULATED, render
+
+EXAMPLE = """\
+# A margo.ai experiment. Lengths are in millimetres, forces in newtons.
+name: {name}
+
+# simulator: try the loop without hardware. Its numbers are not real measurements.
+# manual:    print the designs, pull the fabric yourself, fill in a sheet.
+tester: {tester}
+
+shape:
+  template: {template}  # ridges: straight teeth. waves: fingertips that interlock.
+  parameters:
+    # One number is fixed. A range [low, high] is searched.
+    width: 20
+    length: 30
+    base: 6             # thickness under the teeth
+    edge_radius: 1
+    depth: [0.4, 3]     # height of the teeth
+    pitch: [1.5, 8]     # distance from tooth to tooth
+{crest}
+# Two screw holes in the back. Remove this section for a plain back.
+mount:
+  hole_diameter: 2.5
+  hole_depth: 4
+  hole_spacing: 14
+
+test:
+  grip_force: 40        # how hard the gripper squeezes
+  target_force: 50      # a pull held at this force counts as a full success
+  repeats: 3            # pulls per fabric for each design
+
+# 0 scores the average over fabrics, 1 scores only the worst fabric.
+worst_fabric_weight: 0.5
+batch_size: 4           # designs printed and tested together
+seed: 1
+
+{fabrics}"""
+CREST = "    crest: [0.4, 2]     # flat top of a tooth\n"
+FABRICS = {
+    "manual": "fabrics:\n  - towel\n  - cotton twill\n  - denim\n",
+    "simulator": (
+        "# Properties used only by the simulator. These values are invented.\n"
+        "fabrics:\n"
+        "  towel: {friction: 0.40, thickness: 2.0, bend_length: 1.0}\n"
+        "  cotton twill: {friction: 0.32, thickness: 0.6, bend_length: 1.8}\n"
+        "  denim: {friction: 0.22, thickness: 1.0, bend_length: 3.5}\n"
+    ),
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        args.action(args)
+    except (ConfigError, LabError, JournalError, OSError) as error:
+        return _complain(str(error))
+    except SpaceExhausted as error:
+        return _complain(f"{error}. Widen a range and run 'margo revise', or finish here")
+    except KeyboardInterrupt:
+        print("\nStopped. Progress is saved; run the same command to continue.", file=sys.stderr)
+        return 130
+    return 0
+
+
+def _complain(message: str) -> int:
+    print("margo: " + " ".join(message.split()), file=sys.stderr)
+    return 2
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="margo", description="Design, print, test and improve gripper fingertips."
+    )
+    commands = parser.add_subparsers(required=True, metavar="command")
+
+    def command(name: str, action, help: str) -> argparse.ArgumentParser:
+        sub = commands.add_parser(name, help=help, description=help)
+        sub.add_argument("folder", type=Path, help="experiment folder")
+        sub.set_defaults(action=action)
+        return sub
+
+    init = command("init", _init, "create a new experiment")
+    init.add_argument("--tester", choices=TESTERS, default="simulator")
+    init.add_argument("--template", choices=list(shapes.TEMPLATES), default="ridges")
+    run = command("run", _run, "run the loop in the simulator")
+    run.add_argument(
+        "--designs", type=int, default=40, help="stop at this many designs in total (default 40)"
+    )
+    command("suggest", _suggest, "propose designs to print and test by hand")
+    record = command("record", _record, "import a filled result sheet")
+    record.add_argument("sheet", type=Path, nargs="?", help="default: the latest sheet")
+    fail = command("fail", _fail, "mark a design that could not be printed or tested")
+    fail.add_argument("design", type=int)
+    fail.add_argument("reason")
+    revise = command("revise", _revise, f"continue with an edited {EXPERIMENT}")
+    revise.add_argument("reason", help="why you changed it; goes into the history")
+    command("status", _status, "show progress and the best designs")
+    command("report", _report, "write report.html")
+    return parser
+
+
+def _init(args) -> None:
+    path = args.folder / EXPERIMENT
+    if path.exists():
+        raise LabError(f"{path} already exists")
+    args.folder.mkdir(parents=True, exist_ok=True)
+    text = EXAMPLE.format(
+        name=json.dumps(args.folder.resolve().name, ensure_ascii=False),
+        tester=args.tester,
+        template=args.template,
+        crest=CREST if args.template == "ridges" else "",
+        fabrics=FABRICS[args.tester],
+    )
+    path.write_text(text, encoding="utf-8")
+    step = "run" if args.tester == "simulator" else "suggest"
+    print(f"Created {path}\nEdit it, then: margo {step} {args.folder}")
+
+
+def _run(args) -> None:
+    lab = Lab(args.folder)
+    before = len(lab.ranking())
+
+    def progress(tested, score) -> None:
+        print(
+            f"design {tested.id:>4}  score {score.total:.2f}  "
+            f"weakest: {score.worst_fabric} ({score.worst:.2f})"
+        )
+
+    lab.run(args.designs, progress)
+    if len(lab.ranking()) == before:
+        print(f"The experiment already has {len(lab.tested)} designs; raise --designs to go on.")
+    _status(args)
+
+
+def _suggest(args) -> None:
+    lab = Lab(args.folder)
+    path, new = lab.suggest()
+    waiting = lab.pending()
+    ids = ", ".join(str(tested.id) for tested in waiting)
+    if new:
+        print(f"Print designs {ids} from {args.folder / 'designs'}, one pair of fingertips each.")
+    else:
+        print(f"The current batch is not finished. Still waiting for designs {ids}.")
+    print(f"Write the highest force each pull held, in newtons, into {path}")
+    print(f"Then: margo record {args.folder}")
+    print(f'If a print fails: margo fail {args.folder} NUMBER "reason"')
+
+
+def _record(args) -> None:
+    lab = Lab(args.folder)
+    sheet = args.sheet or lab.latest_sheet()
+    result = lab.record(sheet)
+    if not (result.added or result.corrected or result.unchanged):
+        print(f"There are no filled rows in {sheet}")
+        return
+    print(f"Added {result.added}, corrected {result.corrected}, unchanged {result.unchanged}.")
+    if result.missing:
+        pulls = "pull" if result.missing == 1 else "pulls"
+        print(f"{result.missing} {pulls} still missing in this batch.")
+    else:
+        print(f"Batch complete. Next: margo suggest {args.folder}")
+
+
+def _fail(args) -> None:
+    Lab(args.folder).fail(args.design, args.reason)
+    print(f"Design {args.design} is marked as failed and scores zero.")
+
+
+def _revise(args) -> None:
+    lab = Lab(args.folder)
+    lab.revise(args.reason)
+    print(
+        f"Stage {len(lab.stages)} started. "
+        f"{len(lab.learned())} earlier results still apply to the new search."
+    )
+
+
+def _status(args) -> None:
+    lab = Lab(args.folder)
+    ranking = lab.ranking()
+    print(f"\n{lab.active.name}: stage {max(len(lab.stages), 1)}, {len(lab.tested)} designs")
+    if lab.edited:
+        print(f'{EXPERIMENT} was edited; run: margo revise {args.folder} "reason"')
+    if lab.stages and lab.pending():
+        print(f"Waiting for results of designs {', '.join(str(t.id) for t in lab.pending())}")
+    for result in ranking[:3]:
+        shape = ", ".join(f"{name} {result.design[name]:g}" for name in result.design)
+        print(
+            f"  design {result.id}: score {result.score.total:.2f}, "
+            f"weakest {result.score.worst_fabric} ({result.score.worst:.2f}); {shape}"
+        )
+    if not ranking:
+        print("No results under the current test conditions yet.")
+    elif lab.active.tester == "simulator":
+        print(SIMULATED)
+
+
+def _report(args) -> None:
+    html = render(Lab(args.folder))
+    path = args.folder / "report.html"
+    path.write_text(html, encoding="utf-8")
+    print(f"Wrote {path}")

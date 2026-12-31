@@ -1,0 +1,93 @@
+import csv
+import re
+
+import pytest
+import yaml
+
+from margo_ai.cli import main
+
+
+@pytest.fixture
+def call(capsys):
+    def run(*args, code=0):
+        assert main([str(a) for a in args]) == code
+        out, err = capsys.readouterr()
+        return err if code else out
+
+    return run
+
+
+def edit(folder, change):
+    path = folder / "experiment.yaml"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    change(raw)
+    path.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+
+
+@pytest.mark.parametrize("template", ["ridges", "waves"])
+def test_simulator_from_start_to_report(call, tmp_path, template):
+    folder = tmp_path / "demo: 1"
+    call("init", folder, "--template", template)
+    assert "simulat" in call("run", folder, "--designs", 8).lower()
+    assert "not real measurements" in call("status", folder)
+    call("report", folder)
+    html = (folder / "report.html").read_text(encoding="utf-8")
+    assert "not real measurements" in html and "demo: 1" in html
+    assert not re.search(r"""(src|href)=["']https?:""", html)
+
+
+def test_manual_from_start_to_report(call, tmp_path):
+    folder = tmp_path / "real"
+    call("init", folder, "--tester", "manual")
+    edit(folder, lambda raw: raw.update(fabrics=["<b>джинсы</b>", "towel"], batch_size=2))
+    out = call("suggest", folder)
+    sheet = folder / "sheets/batch-001.csv"
+    assert str(sheet) in out
+    with sheet.open(encoding="utf-8-sig", newline="") as file:
+        rows = list(csv.DictReader(file))
+    for row in rows:
+        row["held_force_n"] = "10" if "джинсы" in row["fabric"] else "60"
+    with sheet.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows[:-1])
+    assert "1 pull still missing" in call("record", folder)
+    call("fail", folder, 2, "cracked <script>")
+    edit(folder, lambda raw: raw["shape"]["parameters"].update(depth=[1, 2]))
+    assert "margo revise" in call("status", folder)
+    call("revise", folder, "deeper teeth & fewer")
+    call("report", folder)
+    html = (folder / "report.html").read_text(encoding="utf-8")
+    assert "not real measurements" not in html
+    assert "<b>джинсы" not in html and "&lt;b&gt;джинсы" in html
+    assert "<script>" not in html.split("</style>")[1].split("<script>\n")[0]
+    assert "deeper teeth &amp; fewer" in html
+    assert "0 of 3" in html and "3 of 3" in html  # Held pulls per fabric.
+
+
+def test_mistakes_are_one_line_without_traceback(call, tmp_path):
+    folder = tmp_path / "x"
+    assert call("run", folder, code=2).count("\n") == 1
+    call("init", folder)
+    assert "already" in call("init", folder, code=2)
+    assert "no results" in call("report", folder, code=2)
+    edit(folder, lambda raw: raw.update(tester="robot"))
+    assert "robot" in call("status", folder, code=2)
+
+
+def test_empty_sheet_is_pointed_out(call, tmp_path):
+    folder = tmp_path / "x"
+    call("init", folder, "--tester", "manual")
+    call("suggest", folder)
+    assert "no filled rows" in call("record", folder)
+
+
+def test_stopping_with_ctrl_c_is_calm(call, tmp_path, monkeypatch):
+    folder = tmp_path / "x"
+    call("init", folder)
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("margo_ai.lab.Lab.run", interrupted)
+    assert "saved" in call("run", folder, code=130)
