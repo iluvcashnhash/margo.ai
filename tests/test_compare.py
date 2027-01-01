@@ -47,7 +47,7 @@ def test_a_large_difference_is_seen():
 def test_range_contains_the_score_and_shrinks_with_more_pulls():
     few = Comparison({1: {"a": [20, 30, 25], "b": [30, 35, 25]}}, T, W).score(1)
     many = Comparison({1: {"a": [20, 30, 25] * 5, "b": [30, 35, 25] * 5}}, T, W).score(1)
-    assert few.value == many.value == pytest.approx(0.525)
+    assert [few.value, many.value] == pytest.approx([0.525, 0.525])
     assert few.low < many.low < few.value < many.high < few.high
 
 
