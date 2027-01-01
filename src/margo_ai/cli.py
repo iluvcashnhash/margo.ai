@@ -113,10 +113,13 @@ def _parser() -> argparse.ArgumentParser:
     record.add_argument("sheet", type=Path, nargs="?", help="default: the latest sheet")
     confirm = command("confirm", _confirm, "pull the best designs again and judge them afresh")
     confirm.add_argument(
-        "--top", type=_count, default=3, metavar="N", help="how many designs to check (default 3)"
+        "--top", type=_count, metavar="N", help="how many designs to check (default 3)"
     )
     confirm.add_argument(
-        "--pulls", type=_count, default=5, metavar="N", help="pulls per fabric (default 5)"
+        "--pulls",
+        type=_several,
+        metavar="N",
+        help="pulls per fabric, at least 2 (default 5)",
     )
     confirm.add_argument(
         "--without-current",
@@ -149,6 +152,15 @@ def _count(text: str) -> int:
         number = 0
     if number < 1:
         raise argparse.ArgumentTypeError(f"{text} is not a whole number of at least 1")
+    return number
+
+
+def _several(text: str) -> int:
+    number = _count(text)
+    if number < 2:
+        raise argparse.ArgumentTypeError(
+            "one pull cannot show how much pulls scatter; use 2 or more"
+        )
     return number
 
 
@@ -194,10 +206,13 @@ def _suggest(args) -> None:
         print(f"Print designs {ids}, one pair of fingertips each.")
     else:
         print(f"The current batch is not finished. Still waiting for designs {ids}.")
-    plates = lab.plates(waiting[0].batch)
-    print("All of them laid out for the printer: " + ", ".join(str(p) for p in plates))
-    print(f"Each pair on its own: {args.folder / 'designs'}")
-    bare = [str(t.id) for t in waiting if not shapes.label_fits(t.design, t.id)]
+    unprinted = lab.unprinted()
+    if unprinted:
+        which = "All of them" if len(unprinted) == len(waiting) else "Those without any pulls"
+        plates = ", ".join(str(path) for path in lab.plates(waiting[0].batch))
+        print(f"{which}, laid out for the printer: {plates}")
+        print(f"Each pair on its own: {args.folder / 'designs'}")
+    bare = [str(t.id) for t in unprinted if not shapes.label_fits(t.design, t.id)]
     if bare:
         print(f"Too thin for an engraved number, mark by hand: {', '.join(bare)}")
     _print_how_to_record(args, lab, path)
@@ -213,9 +228,15 @@ def _print_how_to_record(args, lab: Lab, path: Path) -> None:
 def _confirm(args) -> None:
     lab = Lab(args.folder)
     if args.more:
+        if args.top or args.pulls or args.without_current:
+            raise LabError(
+                "--more adds pulls to the latest check as it is; use it without the rest"
+            )
         path, started = lab.extend(args.more), True
     else:
-        path, started = lab.confirm(args.top, args.pulls, not args.without_current, args.new)
+        path, started = lab.confirm(
+            args.top or 3, args.pulls or 5, not args.without_current, args.new
+        )
     if path is None:
         _print_outcome(args, lab.outcome())
         print(SIMULATED)
@@ -249,6 +270,7 @@ def _record(args) -> None:
     lab = Lab(args.folder)
     sheet = args.sheet or lab.latest_sheet()
     result = lab.record(sheet)
+    print(f"Read {sheet}")
     if not (result.added or result.corrected or result.unchanged):
         print(f"There are no filled rows in {sheet}")
         return
@@ -264,7 +286,10 @@ def _record(args) -> None:
         if outcome and outcome.check.number == result.check:
             _print_outcome(args, outcome)
         else:
-            print("Check complete.")
+            print(
+                f"Check {result.check} is complete, but it does not count now: it was made under "
+                "earlier test conditions, or a newer check has replaced it."
+            )
     else:
         print(f"Batch complete. Next: margo suggest {_quoted(args.folder)}")
 
@@ -294,6 +319,12 @@ def _print_left_behind(lab: Lab) -> None:
             f"Unfinished from an earlier stage: {_waiting(designs)}. "
             f"You can still record them from {lab.sheet(batch)}"
         )
+    check = lab.overtaken_check()
+    if check:
+        print(
+            f"Check {check.number} was not finished before the test conditions changed, so it "
+            "does not count now. Start a new one with 'margo confirm'."
+        )
 
 
 def _revise(args) -> None:
@@ -317,13 +348,13 @@ def _status(args) -> None:
     if lab.stages:
         _print_left_behind(lab)
     outcome = lab.outcome()
-    if outcome:
+    if outcome and outcome.finished:
         print(f"Check {outcome.check.number}: {outcome.verdict()}")
     check = lab.open_check()
     if check:
         missing = len(lab.check_missing(check))
         print(f"Waiting for {missing} pulls of check {check.number}")
-    if outcome and ranking:
+    if outcome and outcome.finished and ranking:
         print("Scores in the search, which tend to be a little too good:")
     for result in ranking[:3]:
         shape = ", ".join(f"{name} {result.design[name]:g}" for name in result.design)

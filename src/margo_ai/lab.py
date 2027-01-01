@@ -239,7 +239,19 @@ class Lab:
     def open_check(self) -> Check | None:
         """The latest check, if it still waits for results."""
         latest = next(iter(self._valid_checks()), None)
-        return latest if latest and self.check_missing(latest) else None
+        if latest is None or not self._designs_left(latest) or not self.check_missing(latest):
+            return None
+        return latest
+
+    def overtaken_check(self) -> Check | None:
+        """The latest check, if a later stage changed the test before it was finished."""
+        latest = self.checks[-1] if self.checks else None
+        if latest is None or latest in self._valid_checks() or not self.check_missing(latest):
+            return None
+        return latest
+
+    def _designs_left(self, check: Check) -> bool:
+        return any(who != CURRENT for who in self._in_check(check))
 
     def outcome(self) -> Outcome | None:
         """The latest check that was finished, or else whatever the others show so far."""
@@ -247,7 +259,7 @@ class Lab:
         for check in self._valid_checks():
             failed = [w for w in check.who if w not in self._in_check(check)]
             outcome = judge(check, failed, self.active)
-            if outcome and not self.check_missing(check, check.sheets[0]):
+            if outcome and outcome.finished:
                 return outcome
             found += [outcome] if outcome else []
         return found[0] if found else None
@@ -266,6 +278,7 @@ class Lab:
             best = [result.id for result in self.ranking() if result.failed is None][:top]
             if not best:
                 raise LabError("there are no results to check under the current test conditions")
+            self._refuse_leftover(self._check_path(len(self.checks) + 1, 0), "check")
             self._write(
                 "human",
                 "check_started",
@@ -285,8 +298,9 @@ class Lab:
             raise LabError("there is no check under the current test conditions to extend")
         if self.check_missing(check):
             raise LabError(f"check {check.number} is unfinished; record its results first")
-        if not self._in_check(check) or self._in_check(check) == [CURRENT]:
+        if not self._designs_left(check):
             raise LabError(f"every design in check {check.number} has failed; start a new one")
+        self._refuse_leftover(self._check_path(check.number, len(check.sheets)), "check")
         self._write("human", "check_extended", check=check.number, repeats=check.repeats + more)
         return self._continue_check(check)
 
@@ -304,22 +318,31 @@ class Lab:
             return None
         part = next(i for i, sheet in enumerate(check.sheets) if self.check_missing(check, sheet))
         path = self.check_sheet(check, part)
-        if not path.exists():
-            self._save_sheet(
-                path,
-                ("check", *COLUMNS),
-                [
-                    [check.number, who, f, r, check.pulls[who].get((f, r), "")]
-                    for who in self._in_check(check)
-                    for f in check.stage.config.fabrics
-                    for r in check.sheets[part]
-                ],
-            )
+        self._complete_sheet(
+            path,
+            ("check", *COLUMNS),
+            [
+                [check.number, who, f, r, check.pulls[who].get((f, r), "")]
+                for who in self._in_check(check)
+                for f in check.stage.config.fabrics
+                for r in check.sheets[part]
+            ],
+        )
         return path
 
     def check_sheet(self, check: Check, part: int) -> Path:
+        return self._check_path(check.number, part)
+
+    def _check_path(self, number: int, part: int) -> Path:
         suffix = f"-{part + 1}" if part else ""
-        return self.folder / "sheets" / f"check-{check.number:03d}{suffix}.csv"
+        return self.folder / "sheets" / f"check-{number:03d}{suffix}.csv"
+
+    def _refuse_leftover(self, path: Path, owner: str) -> None:
+        if path.exists() and self.active.tester == "manual":
+            raise LabError(
+                f"{path} already exists but belongs to no {owner} in the journal. "
+                "Move it away so that old results are not taken for new ones"
+            )
 
     # Actions
 
@@ -351,22 +374,32 @@ class Lab:
         self._require_current_file()
         new = not (self.stages and self.pending())
         if new:
-            stale = self.sheet(self.batches + 1)
-            if stale.exists():
-                raise LabError(
-                    f"{stale} already exists but belongs to no batch in the journal. "
-                    "Move it away so that old results are not taken for new ones"
-                )
+            self._refuse_leftover(self.sheet(self.batches + 1), "batch")
             self._propose(self.config.batch_size)
         batch = self.pending()[0].batch
-        if not new:
-            # The plate size may have changed, or a design may have failed.
-            waiting = [t for t in self.tested.values() if t.batch == batch and t.failed is None]
-            self._write_plates(batch, [mesh for t in waiting for mesh in _models(t).values()])
+        unprinted = self.unprinted()
+        if not new and unprinted:
+            # A design may have failed, the plate size may have changed, or the batch may
+            # come from version 0.1, which did not engrave numbers.
+            models = {t.id: _models(t) for t in unprinted}
+            self._write_plates(batch, models)
+            self._write_models(models)
         path = self.sheet(batch)
-        if not path.exists():
-            self._write_sheet(path, [t for t in self.tested.values() if t.batch == batch])
+        self._complete_sheet(
+            path,
+            COLUMNS,
+            [
+                [t.id, fabric, repeat, t.pulls.get((fabric, repeat), "")]
+                for t in self.tested.values()
+                if t.batch == batch and t.failed is None
+                for fabric, repeat in t.expected
+            ],
+        )
         return path, new
+
+    def unprinted(self) -> list[Tested]:
+        """Designs of the current batch that nobody has pulled yet."""
+        return [t for t in self.pending() if not t.pulls]
 
     def record(self, sheet: Path) -> RecordResult:
         """Import a filled sheet. Either every filled row is accepted or none is."""
@@ -500,19 +533,21 @@ class Lab:
         ]
         models = {t.id: _models(t) for t in batch}
         if config.tester == "manual":
-            self._write_plates(
-                self.batches + 1, [mesh for pair in models.values() for mesh in pair.values()]
-            )
+            self._write_plates(self.batches + 1, models)
+        self._write_models(models)
+        entries = [{"id": t.id, "parameters": t.design} for t in batch]
+        # Written last and as one line: a crash leaves either the whole batch or none.
+        self._write("program", "batch_proposed", batch=self.batches + 1, designs=entries)
+
+    def _write_models(self, models: Models) -> None:
         for number, pair in models.items():
             folder = self.folder / "designs" / f"{number:04d}"
             folder.mkdir(parents=True, exist_ok=True)
             for finger, mesh in pair.items():
                 shapes.write_stl(mesh, folder / f"{finger}.stl")
-        entries = [{"id": t.id, "parameters": t.design} for t in batch]
-        # Written last and as one line: a crash leaves either the whole batch or none.
-        self._write("program", "batch_proposed", batch=self.batches + 1, designs=entries)
 
-    def _write_plates(self, batch: int, meshes: list[shapes.Mesh]) -> None:
+    def _write_plates(self, batch: int, models: Models) -> None:
+        meshes = [mesh for pair in models.values() for mesh in pair.values()]
         try:
             # The file, not the stage: a new plate size needs no new stage.
             found = plates.arrange(meshes, self.config.plate)
@@ -541,26 +576,31 @@ class Lab:
     def sheet(self, batch: int) -> Path:
         return self.folder / "sheets" / f"batch-{batch:03d}.csv"
 
-    def _write_sheet(self, path: Path, batch: list[Tested]) -> None:
-        self._save_sheet(
-            path,
-            COLUMNS,
-            [
-                [tested.id, fabric, repeat, tested.pulls.get((fabric, repeat), "")]
-                for tested in batch
-                if tested.failed is None
-                for fabric, repeat in tested.expected
-            ],
-        )
+    def _complete_sheet(self, path: Path, columns: tuple[str, ...], rows: list[list]) -> None:
+        """Write a sheet, or add the rows it lacks. What the user typed is never touched."""
+        if not path.exists():
+            path.parent.mkdir(exist_ok=True)
+            delimiter = ";" if _decimal_comma() else ","
+            # The byte order mark makes Excel read non-English fabric names correctly.
+            path.write_text(_csv([columns, *rows], delimiter), encoding="utf-8-sig", newline="")
+            return
+        try:
+            present = {(row.who, row.fabric, row.repeat) for row in _read_sheet(path)}
+        except LabError:
+            return  # Half-typed; 'record' explains what is wrong with it.
+        # Rows go missing when a design is marked as failed and then taken back.
+        absent = [row for row in rows if row[-1] == "" and tuple(row[-4:-1]) not in present]
+        if absent:
+            text = path.read_bytes().decode("utf-8-sig")
+            header = next(csv.reader([text.partition("\n")[0]], delimiter=_delimiter(text)))
+            order = [columns.index(name) if name in columns else None for name in header]
+            cells = [["" if i is None else row[i] for i in order] for row in absent]
+            with path.open("a", encoding="utf-8", newline="") as file:
+                file.write("" if text.endswith("\n") else "\r\n")
+                file.write(_csv(cells, _delimiter(text)))
 
-    def _save_sheet(self, path: Path, columns: tuple[str, ...], rows: list[list]) -> None:
-        path.parent.mkdir(exist_ok=True)
-        comma = _decimal_comma()
-        # The byte order mark makes Excel read non-English fabric names correctly.
-        with path.open("w", encoding="utf-8-sig", newline="") as file:
-            writer = csv.writer(file, delimiter=";" if comma else ",")
-            writer.writerow(columns)
-            writer.writerows(rows)
+
+Models = dict[int, dict[str, shapes.Mesh]]
 
 
 def _models(tested: Tested) -> dict[str, shapes.Mesh]:
@@ -589,6 +629,16 @@ def _decimal_comma() -> bool:
         locale.setlocale(locale.LC_NUMERIC, before)
 
 
+def _csv(rows: list, delimiter: str) -> str:
+    text = io.StringIO(newline="")
+    csv.writer(text, delimiter=delimiter).writerows(rows)
+    return text.getvalue()
+
+
+def _delimiter(text: str) -> str:
+    return max(",;\t", key=text.partition("\n")[0].count)
+
+
 def _read_sheet(path: Path) -> list[_Row]:
     """Rows of a result sheet. Broken rows without a force are left out."""
     try:
@@ -598,8 +648,7 @@ def _read_sheet(path: Path) -> list[_Row]:
     except UnicodeDecodeError:
         raise LabError(f"{path} is not UTF-8; save it as 'CSV UTF-8'") from None
     header = text.partition("\n")[0]
-    delimiter = max(",;\t", key=header.count)
-    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter)
+    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=_delimiter(text))
     absent = [name for name in COLUMNS if name not in (reader.fieldnames or [])]
     if absent and all(name in header for name in COLUMNS):
         raise LabError(

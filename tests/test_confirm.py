@@ -6,7 +6,9 @@ import numpy as np
 import pytest
 import yaml
 
+from margo_ai import shapes
 from margo_ai.cli import main
+from margo_ai.compare import Comparison, more_pulls
 from margo_ai.lab import Lab, LabError
 
 FORCE = {"1": 20, "2": 40, "3": 35, "4": 30, "current": 25}
@@ -164,6 +166,8 @@ def test_half_filled_check_waits_and_keeps_its_sheet(lab):
     assert path.read_bytes() == before
     outcome = lab.outcome()
     assert [e.who for e in outcome.entrants] == [2] and outcome.current is None
+    assert outcome.waiting == [3, "current"]
+    assert "best" not in outcome.verdict() and "3, the current fingertip" in outcome.verdict()
     path.unlink()
     lab.confirm(top=2, repeats=2)
     assert sum(row["held_force_n"] != "" for row in read(path)) == 4
@@ -318,10 +322,15 @@ def test_check_from_the_command_line(call, lab):
 
 def test_unclear_check_says_what_to_do_next(call, lab):
     path, _ = lab.confirm(top=1, repeats=3)
-    level = {"2": [30, 33, 36], "current": [29, 32, 35]}
+    level = {"2": [30, 33, 36], "current": [25, 28, 31]}
     fill(path, lambda row: level[row["design"]][int(row["repeat"]) - 1])
     out = call("record", lab.folder)
     assert "No clear difference" in out
+    lab = Lab(lab.folder)
+    extra = lab.outcome().more
+    assert extra and f"about {extra} more pulls" in out and f"--more {extra}" in out
+    # One look later the same gap has to pass a slightly stricter test.
+    assert lab.outcome().more > more_pulls(lab.outcome().pick.gap, 3)
 
 
 def test_report_points_out_a_better_unchecked_design(call, lab):
@@ -340,3 +349,146 @@ def test_report_points_out_a_better_unchecked_design(call, lab):
 def test_senseless_numbers_are_refused(call, lab, option):
     with pytest.raises(SystemExit):
         main(["confirm", str(lab.folder), option, "0"])
+
+
+# Found in review
+
+
+def add_rows(path, force, designs):
+    fill(path, lambda row: force(row) if row["design"] in designs else None)
+
+
+def test_unfinished_check_is_not_presented_as_a_result(call, lab):
+    path, _ = lab.confirm(top=3, repeats=2)
+    add_rows(path, typical, {"4"})
+    lab.record(path)
+    for out in (call("status", lab.folder), call("report", lab.folder)):
+        assert "did best" not in out
+    html = (lab.folder / "report.html").read_text(encoding="utf-8")
+    assert "Check 1 is not finished" in html and "Best design so far: 2" in html
+    assert "Best of the checked" not in html and "repeat the test before" in html
+
+
+def test_leftover_check_sheet_is_not_taken_for_a_new_one(lab):
+    journal = lab.journal.path.read_bytes()
+    path, _ = lab.confirm(top=2, repeats=2)
+    fill(path, typical)
+    lab.record(path)
+    lab.journal.path.write_bytes(journal)
+    with pytest.raises(LabError, match="check-001.csv already exists"):
+        Lab(lab.folder).confirm(top=2, repeats=2)
+    assert lab.journal.path.read_bytes() == journal
+
+
+def test_sheet_gets_the_rows_of_a_design_that_came_back(lab):
+    path, _ = lab.confirm(top=2, repeats=2)
+    fill(path, typical)
+    lab.record(path)
+    lab.fail(2, "worn")
+    more = lab.extend(2)
+    lab.unfail(2)
+    fill(more, typical)
+    lab.record(more)
+    assert lab.confirm(top=2, repeats=2) == (more, False)
+    data = read(more)
+    assert [r["design"] for r in data if not r["held_force_n"]] == ["2"] * 4
+    assert sum(r["held_force_n"] != "" for r in data) == 8
+    fill(more, typical)
+    assert lab.record(more).missing == 0
+
+
+def test_check_without_working_designs_is_over(lab):
+    lab.confirm(top=1, repeats=2)
+    lab.fail(2, "broke")
+    path, new = lab.confirm(top=1, repeats=2)
+    assert new and {row["design"] for row in read(path)} == {"3", "current"}
+
+
+def test_plate_of_a_resumed_batch_holds_only_what_is_left_to_print(call, lab):
+    sheet, _ = lab.suggest()
+    add_rows(sheet, lambda row: 30, {"5"})
+    lab.record(sheet)
+    lab.fail(6, "snapped")
+    out = call("suggest", lab.folder)
+    assert "laid out for the printer" in out and "7, 8" in out
+    singles = [p for n in (7, 8) for p in (lab.folder / f"designs/{n:04d}").iterdir()]
+    (plate,) = lab.plates(2)
+    assert len(corners(plate)) == sum(len(corners(p)) for p in singles)
+    add_rows(sheet, lambda row: 30 if row["repeat"] == "1" else None, {"7", "8"})
+    lab.record(sheet)
+    assert "laid out for the printer" not in call("suggest", lab.folder)
+
+
+def test_models_carry_their_own_number(lab):
+    for number in (1, 4):
+        design = lab.tested[number].design
+        expected = shapes.build("ridges", design, lab.active.mount, number)
+        for finger, mesh in expected.items():
+            points = corners(lab.folder / f"designs/{number:04d}/{finger}.stl")
+            assert points == pytest.approx(
+                mesh.vertices[mesh.triangles].reshape(-1, 3).astype("<f4")
+            )
+
+
+def test_resumed_batch_of_version_0_1_gets_numbers(lab):
+    sheet, _ = lab.suggest()
+    path = lab.folder / "designs/0005/finger_a.stl"
+    numbered = path.read_bytes()
+    path.write_bytes(b"without a number")
+    assert lab.suggest() == (sheet, False)
+    assert path.read_bytes() == numbered
+
+
+def test_thin_fingertips_are_announced(call, tmp_path, raw):
+    raw.update(tester="manual", fabrics=["towel"], mount=None, batch_size=2)
+    raw["shape"]["parameters"]["base"] = 2
+    (tmp_path / "experiment.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
+    assert "mark by hand: 1, 2" in call("suggest", tmp_path)
+
+
+def test_check_overtaken_by_a_revision_is_explained(call, lab):
+    path, _ = lab.confirm(top=1, repeats=2)
+    fill(path, typical)
+    edit(lab, lambda raw: raw["test"].update(target_force=30))
+    assert "check 1" in call("revise", lab.folder, "lighter").lower()
+    assert "check 1" in call("status", lab.folder).lower()
+    assert "earlier test conditions" in call("record", lab.folder, path)
+
+
+def test_record_names_the_sheet_it_read(call, lab):
+    path, _ = lab.confirm(top=1, repeats=2)
+    fill(path, typical)
+    assert str(path) in call("record", lab.folder)
+
+
+def test_more_does_not_swallow_other_options(call, lab):
+    path, _ = lab.confirm(top=1, repeats=2)
+    fill(path, typical)
+    lab.record(path)
+    for extra in (["--pulls", "9"], ["--top", "2"], ["--without-current"]):
+        assert "--more" in call("confirm", lab.folder, "--more", 2, *extra, code=2)
+
+
+def test_one_pull_is_not_a_check(lab):
+    with pytest.raises(SystemExit):
+        main(["confirm", str(lab.folder), "--pulls", "1"])
+
+
+def test_every_design_and_every_look_widens_the_range(lab):
+    def force(row):
+        return {"current": 25}.get(row["design"], 30) + 2 * (int(row["repeat"]) % 3)
+
+    def expected(outcome, chances):
+        tips = {e.who: e.pulls for e in [*outcome.entrants, outcome.current]}
+        order = [who for who in outcome.check.who if who in tips]
+        same = Comparison({who: tips[who] for who in order}, 50, 0.5)
+        return same.lead(outcome.pick.who, "current", chances)
+
+    path, _ = lab.confirm(top=3, repeats=3)
+    fill(path, force)
+    lab.record(path)
+    assert lab.outcome().pick.gap == expected(lab.outcome(), 3)
+    more = lab.extend(3)
+    fill(more, force)
+    lab.record(more)
+    assert lab.outcome().pick.gap == expected(lab.outcome(), 3 * 2)

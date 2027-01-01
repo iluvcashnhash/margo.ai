@@ -156,3 +156,48 @@ def test_number_leaves_a_wall_above_the_screw_hole():
     assert closed(mesh)
     below = mesh.vertices[:, 2][mesh.vertices[:, 2] < 4.5 - 1e-6].max()
     assert below - (2.25 + 1.25) >= 0.5 - 1e-6
+
+
+def engraved(mesh, points):
+    """Which of the points (x, y) lie in the floor of the engraving."""
+    a, b, c = (mesh.vertices[mesh.triangles[:, i]] for i in range(3))
+    floor = np.isclose(np.stack([a, b, c])[:, :, 2], 20 - shapes.ENGRAVING).all(axis=0)
+    a, b, c = (corner[floor][:, :2] for corner in (a, b, c))
+
+    def side(p, q, point):
+        return (q - p)[:, 0] * (point - p)[:, 1] - (q - p)[:, 1] * (point - p)[:, 0]
+
+    found = []
+    for point in points:
+        sides = np.stack([side(a, b, point), side(b, c, point), side(c, a, point)])
+        found.append(bool((sides >= 0).all(axis=0).any() or (sides <= 0).all(axis=0).any()))
+    return found
+
+
+# Strokes of a seven-segment display: top, upper left, upper right, middle, lower left,
+# lower right, bottom.
+SEGMENTS = {
+    "0": "1110111",
+    "2": "1011101",
+    "3": "1011011",
+    "4": "0111010",
+    "5": "1101011",
+    "6": "1101111",
+    "8": "1111111",
+    "9": "1111011",
+}
+
+
+@pytest.mark.parametrize("digit", SEGMENTS)
+def test_digits_read_correctly_from_above(digit):
+    # Seen from above with the grip face up, x runs to the right.
+    number = int("1" + digit)  # 10, 12, ... so that zero is not lost.
+    mesh = shapes.build("waves", PARAMS["waves"], MOUNT, number)["finger_a"]
+    height = 6 - 1.6
+    unit = height / 2.36
+    # Text like 12A: 1, digit, letter at 0, 1.8 and 4.1 units; 5.1 units wide.
+    left = (1.8 - 5.1 / 2) * unit
+    # Slightly off the centre lines, where triangles of the mesh meet.
+    spots = [(0.47, 2), (0, 1.47), (1, 1.47), (0.47, 1.03), (0, 0.47), (1, 0.47), (0.47, 0)]
+    points = [np.array([left + x * unit, 3 + (y - 1) * unit]) for x, y in spots]
+    assert "".join(str(int(hit)) for hit in engraved(mesh, points)) == SEGMENTS[digit]

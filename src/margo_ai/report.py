@@ -31,7 +31,7 @@ def render(lab: Lab) -> str:
         f"<header><h1>{escape(config.name)}</h1><p>{_summary(lab, ranking)}</p></header>",
         warning if config.tester == "simulator" else "",
         _checked(ranking, outcome) if outcome else "",
-        _leader(lab, ranking, outcome)
+        _leader(lab, ranking, outcome if outcome and outcome.finished else None)
         if best.failed is None
         else "<section><h2>No design has worked yet</h2>"
         "<p>Every design tested so far was marked as failed.</p></section>",

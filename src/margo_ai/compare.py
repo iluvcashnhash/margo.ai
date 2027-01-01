@@ -8,7 +8,7 @@ range lies on one side of zero.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -17,6 +17,8 @@ from .scoring import score
 
 Pulls = Mapping[str, Sequence[float]]
 CONFIDENCE = 0.95
+# Identical readings do not mean that the next pull would be identical too.
+LEAST_SCATTER = 0.02  # Of the target force.
 _DRAWS = 20_000
 
 
@@ -27,22 +29,24 @@ class Range:
     high: float
 
 
-def score_range(pulls: Pulls, target_force: float, worst_weight: float) -> Range:
-    value = score(pulls, target_force, worst_weight).total
-    return _range(value, _draws([pulls], target_force, worst_weight)[0], 1 - CONFIDENCE)
+class Comparison:
+    """Fingertips pulled in the same check, with the same fabrics."""
 
+    def __init__(self, tips: Mapping[Hashable, Pulls], target_force: float, worst_weight: float):
+        self._value = {who: score(p, target_force, worst_weight).total for who, p in tips.items()}
+        self._draws = _draws(tips, target_force, worst_weight)
 
-def difference(
-    a: Pulls, b: Pulls, target_force: float, worst_weight: float, comparisons: int = 1
-) -> Range:
-    """How much higher `a` scores than `b`.
+    def score(self, who: Hashable) -> Range:
+        return _range(self._value[who], self._draws[who], 1 - CONFIDENCE)
 
-    With several designs compared to the same fingertip, one of them is more
-    likely to look better by chance, so `comparisons` widens the range.
-    """
-    value = score(a, target_force, worst_weight).total - score(b, target_force, worst_weight).total
-    draws = _draws([a, b], target_force, worst_weight)
-    return _range(value, draws[0] - draws[1], (1 - CONFIDENCE) / comparisons)
+    def lead(self, a: Hashable, b: Hashable, chances: int = 1) -> Range:
+        """How much higher `a` scores than `b`.
+
+        The more designs are compared and the more often the results are looked at, the
+        more `chances` luck has to produce a difference, and the wider the range gets.
+        """
+        draws = self._draws[a] - self._draws[b]
+        return _range(self._value[a] - self._value[b], draws, (1 - CONFIDENCE) / chances)
 
 
 def more_pulls(gap: Range, pulls: int) -> int | None:
@@ -58,31 +62,38 @@ def _range(value: float, draws: np.ndarray, error: float) -> Range:
     return Range(value, min(value, float(low)), max(value, float(high)))
 
 
-def _draws(tips: list[Pulls], target_force: float, worst_weight: float) -> list[np.ndarray]:
+def _draws(tips: Mapping[Hashable, Pulls], target: float, weight: float) -> dict:
     """Plausible true scores of each fingertip."""
-    held = [
-        [np.minimum(np.asarray(forces, float) / target_force, 1) for forces in pulls.values()]
-        for pulls in tips
-    ]
-    # Three pulls say little about their own scatter, so all fabrics share one estimate.
-    # Fabrics that always reached the target show none and would make it look too small.
-    scattered = [h for pulls in held for h in pulls if h.min() < 1]
-    freedom = sum(len(h) - 1 for h in scattered)
-    squares = sum(float(((h - h.mean()) ** 2).sum()) for h in scattered)
     rng = np.random.default_rng(0)
-    # Without a single repeated pull the scatter is unknown: anything is plausible.
-    spread = (
-        np.sqrt(squares / rng.chisquare(freedom, _DRAWS)) if freedom else np.full(_DRAWS, math.inf)
-    )
-    found = []
-    for pulls in held:
-        means = []
-        for h in pulls:
-            if h.min() >= 1:
-                means.append(np.ones(_DRAWS))
-                continue
-            shift = spread * rng.standard_normal(_DRAWS) / math.sqrt(len(h))
-            means.append(np.clip(h.mean() + shift, 0, 1))
-        table = np.array(means)
-        found.append((1 - worst_weight) * table.mean(axis=0) + worst_weight * table.min(axis=0))
-    return found
+    fabrics = list(next(iter(tips.values())))
+    means: dict[Hashable, list[np.ndarray]] = {who: [] for who in tips}
+    for fabric in fabrics:
+        forces = {who: np.asarray(pulls[fabric], float) / target for who, pulls in tips.items()}
+        scatter = _scatter(list(forces.values()), rng)
+        for who, held in forces.items():
+            spread = np.maximum(scatter * held.mean(), LEAST_SCATTER)
+            # Far above the target, no scatter brings the score below 1.
+            middle = held.mean() if held.min() >= 1 else np.minimum(held, 1).mean()
+            shift = spread * rng.standard_normal(_DRAWS) / math.sqrt(len(held))
+            means[who].append(np.clip(middle + shift, 0, 1))
+    return {
+        who: (1 - weight) * np.mean(rows, axis=0) + weight * np.min(rows, axis=0)
+        for who, rows in means.items()
+    }
+
+
+def _scatter(groups: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
+    """Plausible scatter of pulls on one fabric, relative to the average force.
+
+    A few pulls say little about their own scatter, so all fingertips share one estimate
+    per fabric. Fabrics are kept apart: one may scatter far more than the others, and if
+    that is the weakest one, it decides half of the score.
+    """
+    # Pulls stopped at the target all read the same and say nothing about scatter.
+    telling = [g for g in groups if g.mean() > 0 and not (g.min() >= 1 and np.ptp(g) == 0)]
+    freedom = sum(len(g) - 1 for g in telling)
+    if not freedom:
+        unknown = math.inf if min(len(g) for g in groups) < 2 else 0.0
+        return np.full(_DRAWS, unknown)
+    squares = sum(float(((g / g.mean() - 1) ** 2).sum()) for g in telling)
+    return np.sqrt(squares / rng.chisquare(freedom, _DRAWS))

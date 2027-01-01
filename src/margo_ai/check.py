@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .compare import Range, difference, more_pulls, score_range
+from .compare import Comparison, Range, more_pulls
 from .config import Config
 from .scoring import Score, score
 
@@ -69,6 +69,12 @@ class Outcome:
     entrants: list[Entrant]  # Designs, best first.
     current: Entrant | None
     failed: list[int]
+    waiting: list[Who]  # Still without a complete set of pulls.
+    extra: dict[Who, int | None]  # Pulls per fabric that would settle each comparison.
+
+    @property
+    def finished(self) -> bool:
+        return not self.waiting
 
     @property
     def pick(self) -> Entrant:
@@ -84,13 +90,18 @@ class Outcome:
     @property
     def more(self) -> int | None:
         """Extra pulls per fabric worth doing to settle an unclear comparison."""
-        if not self.unclear:
-            return None
-        pulls = min(len(next(iter(e.pulls.values()))) for e in (self.pick, self.current))
-        extra = more_pulls(self.pick.gap, pulls)
+        extra = self.extra.get(self.pick.who) if self.finished and self.unclear else None
         return extra if extra is not None and extra <= MANY_PULLS else None
 
     def verdict(self) -> str:
+        if self.waiting:
+            names = [
+                "the current fingertip" if who == CURRENT else f"{who}" for who in self.waiting
+            ]
+            return (
+                f"Check {self.check.number} is not finished, so there is no verdict yet. "
+                f"Pulls are missing for: {', '.join(names)}."
+            )
         pick, gap = self.pick, self.pick.gap
         mine = f"{pick.score.total:.2f}"
         if gap is None:
@@ -124,19 +135,38 @@ class Outcome:
 def judge(check: Check, failed: list[int], config: Config) -> Outcome | None:
     """What the check shows so far, or None before any design is completely pulled."""
     target, weight = config.target_force, config.worst_fabric_weight
-    pulls = {who: check.usable(who) for who in check.who if who not in failed}
-    mine = pulls.pop(CURRENT, None)
-    found = {who: forces for who, forces in pulls.items() if forces is not None}
-    if not found:
+    taking_part = [who for who in check.who if who not in failed]
+    pulls = {who: forces for who in taking_part if (forces := check.usable(who)) is not None}
+    if not any(who != CURRENT for who in pulls):
         return None
+    comparison = Comparison(pulls, target, weight)
+    designs = sum(who != CURRENT for who in check.who)
+    looks = max(
+        1, sum(not any(check.missing(who, sheet) for who in taking_part) for sheet in check.sheets)
+    )
 
-    def entrant(who: Who, forces: dict[str, list[float]], compare: bool) -> Entrant:
-        gap = difference(forces, mine, target, weight, len(pulls)) if compare else None
-        return Entrant(
-            who, forces, score(forces, target, weight), score_range(forces, target, weight), gap
+    def lead(who: Who, looks: int) -> Range | None:
+        if who == CURRENT or CURRENT not in pulls:
+            return None
+        return comparison.lead(who, CURRENT, designs * looks)
+
+    def extra(who: Who) -> int | None:
+        gap = lead(who, looks + 1)
+        count = min(len(next(iter(pulls[w].values()))) for w in (who, CURRENT) if w in pulls)
+        return more_pulls(gap, count) if gap else None
+
+    found = {
+        who: Entrant(
+            who, forces, score(forces, target, weight), comparison.score(who), lead(who, looks)
         )
-
-    entrants = [entrant(who, forces, mine is not None) for who, forces in found.items()]
-    entrants.sort(key=lambda e: -e.score.total)
-    current = entrant(CURRENT, mine, False) if mine is not None else None
-    return Outcome(check, entrants, current, failed)
+        for who, forces in pulls.items()
+    }
+    current = found.pop(CURRENT, None)
+    return Outcome(
+        check=check,
+        entrants=sorted(found.values(), key=lambda e: -e.score.total),
+        current=current,
+        failed=failed,
+        waiting=[who for who in taking_part if who not in pulls],
+        extra={who: extra(who) for who in found},
+    )
