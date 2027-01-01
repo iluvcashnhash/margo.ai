@@ -81,3 +81,11 @@ def test_load_reports_bad_files(tmp_path, raw):
         load_config(path)
     path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     assert load_config(path) == Config.from_dict(raw)
+
+
+def test_plate_has_a_default_and_is_checked(raw):
+    assert Config.from_dict(raw).plate == (220, 220)
+    assert Config.from_dict({**raw, "plate": [180, 180]}).plate == (180, 180)
+    for bad in (220, [220], [0, 220], ["a", 2]):
+        with pytest.raises(ConfigError, match="plate"):
+            Config.from_dict({**raw, "plate": bad})

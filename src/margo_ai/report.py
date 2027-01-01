@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from html import escape
 from itertools import groupby
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import numpy as np
 
 from . import shapes
+from .check import Entrant, Outcome
 from .config import Config
 from .lab import Lab, LabError, Result
 
@@ -23,19 +25,21 @@ def render(lab: Lab) -> str:
     ranking = lab.ranking()
     if not ranking:
         raise LabError("there are no results under the current test conditions yet")
-    config, best = lab.active, ranking[0]
+    config, best, outcome = lab.active, ranking[0], lab.outcome()
     warning = f'<p class="warning"><b>⚠ Simulation.</b> {escape(SIMULATED)}</p>'
     sections = [
         f"<header><h1>{escape(config.name)}</h1><p>{_summary(lab, ranking)}</p></header>",
         warning if config.tester == "simulator" else "",
-        _leader(lab, ranking)
+        _checked(ranking, outcome) if outcome else "",
+        _leader(lab, ranking, outcome)
         if best.failed is None
         else "<section><h2>No design has worked yet</h2>"
         "<p>Every design tested so far was marked as failed.</p></section>",
         f"""<section><h2>Progress</h2>{_progress_chart(ranking)}
         <details><summary>All designs as a table</summary>{_ranking_table(ranking)}</details>
         </section>""",
-        f"<section><h2>Top {min(TOP, len(ranking))}</h2>{_ranking_table(ranking[:TOP])}</section>"
+        f"<section><h2>Top {min(TOP, len(ranking))}{' in the search' if outcome else ''}</h2>"
+        f"{_ranking_table(ranking[:TOP])}</section>"
         if best.failed is None
         else "",
         f"<section><h2>Who decided what</h2>{_history(lab)}</section>",
@@ -43,8 +47,56 @@ def render(lab: Lab) -> str:
     return _PAGE.format(title=escape(config.name), style=_STYLE, body="\n".join(sections), js=_JS)
 
 
-def _leader(lab: Lab, ranking: list[Result]) -> str:
+def _checked(ranking: list[Result], outcome: Outcome) -> str:
+    searched = {result.id: result.score.total for result in ranking}
+    notes = []
+    if outcome.failed:
+        broken = ", ".join(str(number) for number in outcome.failed)
+        notes.append(f"Left out because they failed: {broken}.")
+    best = ranking[0]
+    if best.id not in outcome.check.who and best.score.total > searched[outcome.pick.who]:
+        notes.append(
+            f"Design {best.id} has scored higher in the search and is not checked yet. "
+            "To check it, run margo confirm."
+        )
+    rows = "".join(
+        _checked_row(str(e.who), e, f"{searched[e.who]:.2f}", outcome) for e in outcome.entrants
+    )
+    if outcome.current:
+        rows += _checked_row("current fingertip", outcome.current, "–", outcome)
+    return f"""<section><h2>Checked with new pulls</h2><p>{escape(outcome.verdict())}</p>
+        <div class="scroll"><table><thead><tr><th>Design</th><td>Score</td><td>Probably between</td>
+        <td>Pulls per fabric</td><td>In the search</td><td>Against current</td></tr></thead>
+        {rows}</table></div>
+        <p class="note">Only pulls made after the designs were picked count here. Scores in the
+        search tend to be higher, because a lucky pull helps a design to be picked.
+        {escape(" ".join(notes))}</p></section>"""
+
+
+def _checked_row(name: str, entrant: Entrant, searched: str, outcome: Outcome) -> str:
+    gap = entrant.gap
+    if gap is None:
+        state = "–"
+    elif gap.low > 0:
+        state = f"▲ better by {gap.value:.2f}"
+    elif gap.high < 0:
+        state = f"▼ worse by {-gap.value:.2f}"
+    else:
+        state = "no clear difference"
+    pulls = len(next(iter(entrant.pulls.values())))
+    return (
+        f"<tr><th>{escape(name)}</th><td>{entrant.score.total:.2f}</td>"
+        f"<td>{entrant.range.low:.2f} to {entrant.range.high:.2f}</td><td>{pulls}</td>"
+        f"<td>{searched}</td><td>{state}</td></tr>"
+    )
+
+
+def _leader(lab: Lab, ranking: list[Result], outcome: Outcome | None) -> str:
     config, best = lab.active, ranking[0]
+    if outcome:
+        pick = outcome.pick
+        best = next(result for result in ranking if result.id == pick.who)
+        best = replace(best, score=pick.score, pulls=pick.pulls)
     pulls = len(next(iter(best.pulls.values())))
     holes = ""
     if lab.stages[best.stage - 1].config.mount != config.mount:
@@ -52,16 +104,22 @@ def _leader(lab: Lab, ranking: list[Result]) -> str:
             f"<p class='note'>These models have the earlier screw holes, from stage {best.stage}. "
             "Check that they fit before you print them again.</p>"
         )
-    return f"""<section><h2>Best design so far: {best.id}</h2>
+    caution = (
+        ""
+        if outcome
+        else f"""<p class="note">This design won out of {len(ranking)}, judged by
+        {_count(pulls, "pull")} per fabric. Winners picked this way tend to look a
+        little better than they are, so repeat the test before relying on it: run
+        margo confirm.</p>"""
+    )
+    title = "Best of the checked designs" if outcome else "Best design so far"
+    return f"""<section><h2>{title}: {best.id}</h2>
         <p>Score {best.score.total:.2f} out of 1. Weakest fabric:
         <b>{escape(best.score.worst_fabric)}</b>.
         Models: <code>designs/{best.id:04d}/</code></p>{holes}
         <div class="pair"><figure>{_profile(best)}
         <figcaption>Both fingertips from the side, slightly apart. Screw holes are not
-        drawn</figcaption></figure>{_parameters(best)}</div>
-        <p class="note">This design won out of {len(ranking)}, judged by
-        {_count(pulls, "pull")} per fabric. Winners picked this way tend to look a
-        little better than they are, so repeat the test before relying on it.</p></section>
+        drawn</figcaption></figure>{_parameters(best)}</div>{caution}</section>
         <section><h2>How design {best.id} holds each fabric</h2>
         <p class="note">1 means that every pull reached {config.target_force:g} N. Force above
         that does not make up for a weaker pull.</p>
@@ -251,11 +309,23 @@ def _history(lab: Lab) -> str:
         elif event["type"] == "stage_started":
             flush(time)
             stage += 1
-            settings = _flat(event["config"])
+            # Through Config, so that settings added in later versions are not shown as changes.
+            settings = _flat(Config.from_dict(event["config"]).to_dict())
             text = f"Started stage {stage}" + (f": {event['note']}" if event["note"] else "")
             if previous is not None:
                 text += f" ({_difference(previous, settings)})"
             previous = settings
+            rows.append((event["time"], "human", text))
+        elif event["type"] == "check_started":
+            flush(time)
+            who = "designs " + ", ".join(str(number) for number in event["designs"])
+            who += " and the current fingertip" if event["current"] else ""
+            pulls = _count(event["repeats"], "pull")
+            text = f"Started check {event['check']}: {who}, {pulls} per fabric"
+            rows.append((event["time"], "human", text))
+        elif event["type"] == "check_extended":
+            flush(time)
+            text = f"Extended check {event['check']} to {event['repeats']} pulls per fabric"
             rows.append((event["time"], "human", text))
         elif event["type"] == "design_failed":
             flush(time)

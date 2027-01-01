@@ -17,6 +17,8 @@ from pathlib import Path
 import numpy as np
 from manifold3d import CrossSection, Manifold
 
+from . import lettering
+
 COMMON = ("width", "length", "base", "edge_radius", "depth", "pitch")
 TEMPLATES: dict[str, tuple[str, ...]] = {
     # Straight teeth with a flat crest. Both fingers are identical.
@@ -30,6 +32,8 @@ MIN_FEATURE = 0.4  # One line of a common 0.4 mm nozzle.
 MAX_STEEPNESS = 3.0  # Tooth height over flank width; steeper teeth snap off.
 MIN_WALL = 1.0
 MIN_DEPTH = 0.1
+ENGRAVING = 0.6  # Depth of the number on the side.
+MAX_LABEL = 6.0
 _STEP = 0.1  # Sampling distance along the wave.
 
 
@@ -127,17 +131,37 @@ def _sample_positions(template: str, params: dict[str, float]) -> np.ndarray:
     return np.concatenate([[-half], points, [half]])
 
 
+def _label_height(params: dict[str, float], text: str) -> float:
+    """Height of the number engraved beside the teeth, or 0 where it would be unreadable."""
+    height = min(params["base"] - 2 * 0.8, MAX_LABEL)
+    room = params["length"] - 2 * max(params["edge_radius"], 1.0)
+    height *= min(1, room / lettering.width(text, height)) if height > 0 else 1
+    return height if lettering.stroke(max(height, 0)) >= MIN_FEATURE else 0
+
+
+def label_fits(params: dict[str, float], number: int) -> bool:
+    return _label_height(params, f"{number}A") > 0
+
+
 def build(
-    template: str, params: dict[str, float], mount: dict[str, float] | None
+    template: str,
+    params: dict[str, float],
+    mount: dict[str, float] | None,
+    number: int | None = None,
 ) -> dict[str, Mesh]:
-    """Build both fingertips of a pair."""
+    """Build both fingertips of a pair, marked like 17A and 17B if there is a number."""
     found = problems(template, params, mount)
     if found:
         raise ValueError("; ".join(found))
-    return {finger: _build_one(template, params, mount, finger) for finger in FINGERS}
+    return {
+        finger: _build_one(
+            template, params, mount, finger, "" if number is None else f"{number}{letter}"
+        )
+        for finger, letter in zip(FINGERS, "AB")
+    }
 
 
-def _build_one(template, params, mount, finger) -> Mesh:
+def _build_one(template, params, mount, finger, text) -> Mesh:
     half, width = params["length"] / 2, params["width"]
     x = _sample_positions(template, params)
     y = surface(template, params, x, finger)
@@ -150,6 +174,13 @@ def _build_one(template, params, mount, finger) -> Mesh:
         drill = drill.rotate((-90, 0, 0)).translate((0, -1, width / 2))
         for side in (-1, 1):
             solid -= drill.translate((side * mount["hole_spacing"] / 2, 0, 0))
+    height = _label_height(params, text) if text else 0
+    if height:
+        # Into the side that faces up in print, at most halfway to a screw hole.
+        wall = (width - (mount["hole_diameter"] if mount else 0)) / 2
+        depth = min(ENGRAVING, wall / 2)
+        letters = lettering.outline(text, height).translate((0, params["base"] / 2))
+        solid -= Manifold.extrude(letters, depth + 1).translate((0, 0, width - depth))
     mesh = solid.to_mesh()
     return Mesh(np.asarray(mesh.vert_properties)[:, :3], np.asarray(mesh.tri_verts, dtype=np.int64))
 

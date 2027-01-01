@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from . import shapes
+from .check import CURRENT, Outcome
 from .config import TESTERS, ConfigError
 from .journal import JournalError
 from .lab import EXPERIMENT, Lab, LabError
@@ -48,6 +49,7 @@ test:
 # 0 scores the average over fabrics, 1 scores only the worst fabric.
 worst_fabric_weight: 0.5
 batch_size: 4           # designs printed and tested together
+plate: [220, 220]       # sides of your printer's plate; can be changed at any time
 seed: 1
 
 {fabrics}"""
@@ -109,6 +111,25 @@ def _parser() -> argparse.ArgumentParser:
     command("suggest", _suggest, "propose designs to print and test by hand")
     record = command("record", _record, "import a filled result sheet")
     record.add_argument("sheet", type=Path, nargs="?", help="default: the latest sheet")
+    confirm = command("confirm", _confirm, "pull the best designs again and judge them afresh")
+    confirm.add_argument(
+        "--top", type=_count, default=3, metavar="N", help="how many designs to check (default 3)"
+    )
+    confirm.add_argument(
+        "--pulls", type=_count, default=5, metavar="N", help="pulls per fabric (default 5)"
+    )
+    confirm.add_argument(
+        "--without-current",
+        action="store_true",
+        help="do not compare with the fingertip already on your gripper",
+    )
+    again = confirm.add_mutually_exclusive_group()
+    again.add_argument(
+        "--more", type=_count, metavar="N", help="add N pulls per fabric to the latest check"
+    )
+    again.add_argument(
+        "--new", action="store_true", help="start over although a check is unfinished"
+    )
     fail = command("fail", _fail, "mark a design that could not be printed or tested")
     fail.add_argument("design", type=int)
     fail.add_argument("reason")
@@ -119,6 +140,16 @@ def _parser() -> argparse.ArgumentParser:
     command("status", _status, "show progress and the best designs")
     command("report", _report, "write report.html")
     return parser
+
+
+def _count(text: str) -> int:
+    try:
+        number = int(text)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{text} is not a whole number of at least 1")
+    return number
 
 
 def _init(args) -> None:
@@ -160,12 +191,58 @@ def _suggest(args) -> None:
     waiting = lab.pending()
     ids = ", ".join(str(tested.id) for tested in waiting)
     if new:
-        print(f"Print designs {ids} from {args.folder / 'designs'}, one pair of fingertips each.")
+        print(f"Print designs {ids}, one pair of fingertips each.")
     else:
         print(f"The current batch is not finished. Still waiting for designs {ids}.")
-    print(f"Write the highest force each pull held, in newtons, into {path}")
-    print(f"Then: margo record {_quoted(args.folder)}")
+    plates = lab.plates(waiting[0].batch)
+    print("All of them laid out for the printer: " + ", ".join(str(p) for p in plates))
+    print(f"Each pair on its own: {args.folder / 'designs'}")
+    bare = [str(t.id) for t in waiting if not shapes.label_fits(t.design, t.id)]
+    if bare:
+        print(f"Too thin for an engraved number, mark by hand: {', '.join(bare)}")
+    _print_how_to_record(args, lab, path)
     print(f'If a print fails: margo fail {_quoted(args.folder)} NUMBER "reason"')
+
+
+def _print_how_to_record(args, lab: Lab, path: Path) -> None:
+    print(f"Write the highest force each pull held, in newtons, into {path}")
+    which = "" if path == lab.latest_sheet() else f" {_quoted(path)}"
+    print(f"Then: margo record {_quoted(args.folder)}{which}")
+
+
+def _confirm(args) -> None:
+    lab = Lab(args.folder)
+    if args.more:
+        path, started = lab.extend(args.more), True
+    else:
+        path, started = lab.confirm(args.top, args.pulls, not args.without_current, args.new)
+    if path is None:
+        _print_outcome(args, lab.outcome())
+        print(SIMULATED)
+        return
+    check = lab.open_check()
+    who = list(dict.fromkeys(who for who, _, _ in lab.check_missing(check)))
+    designs = ", ".join(str(w) for w in who if w != CURRENT)
+    if not started:
+        print(
+            f"Check {check.number} is not finished, so its settings stay. To start over, add --new."
+        )
+    if designs:
+        print(f"Pull these designs again, with the fingertips you already printed: {designs}.")
+    if CURRENT in who:
+        print(
+            "Pull the fingertip now on your gripper in the same way, in the rows marked "
+            f"'{CURRENT}'."
+        )
+        if not args.more:
+            print("If there is none to compare with, add --new --without-current.")
+    _print_how_to_record(args, lab, path)
+
+
+def _print_outcome(args, outcome: Outcome) -> None:
+    print(outcome.verdict())
+    if outcome.more:
+        print(f"To add them: margo confirm {_quoted(args.folder)} --more {outcome.more}")
 
 
 def _record(args) -> None:
@@ -180,7 +257,14 @@ def _record(args) -> None:
         print(f"{result.cleared} empty cells already had a recorded force; it was kept.")
     if result.missing:
         pulls = "pull" if result.missing == 1 else "pulls"
-        print(f"{result.missing} {pulls} still missing in this batch.")
+        where = "batch" if result.check is None else "check"
+        print(f"{result.missing} {pulls} still missing in this {where}.")
+    elif result.check is not None:
+        outcome = lab.outcome()
+        if outcome and outcome.check.number == result.check:
+            _print_outcome(args, outcome)
+        else:
+            print("Check complete.")
     else:
         print(f"Batch complete. Next: margo suggest {_quoted(args.folder)}")
 
@@ -232,6 +316,15 @@ def _status(args) -> None:
         print(f"Waiting for {_waiting(lab.pending())}")
     if lab.stages:
         _print_left_behind(lab)
+    outcome = lab.outcome()
+    if outcome:
+        print(f"Check {outcome.check.number}: {outcome.verdict()}")
+    check = lab.open_check()
+    if check:
+        missing = len(lab.check_missing(check))
+        print(f"Waiting for {missing} pulls of check {check.number}")
+    if outcome and ranking:
+        print("Scores in the search, which tend to be a little too good:")
     for result in ranking[:3]:
         shape = ", ".join(f"{name} {result.design[name]:g}" for name in result.design)
         state = (

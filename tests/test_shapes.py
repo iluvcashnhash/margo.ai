@@ -109,3 +109,50 @@ def test_both_ends_are_rounded_wherever_the_teeth_fall(template, pitch):
 def test_fragile_shapes_are_refused(template, change, word):
     mount = MOUNT if word == "hole_depth" else None
     assert word in " ".join(shapes.problems(template, {**PARAMS[template], **change}, mount))
+
+
+# Engraved numbers
+
+
+def closed(mesh):
+    edges = Counter()
+    for a, b, c in mesh.triangles.tolist():
+        edges.update([(a, b), (b, c), (c, a)])
+    return all(n == 1 and edges[(b, a)] == 1 for (a, b), n in edges.items())
+
+
+@pytest.mark.parametrize("template", ["ridges", "waves"])
+@pytest.mark.parametrize("number", [1, 380, 2467, 9850])
+def test_number_is_engraved_into_the_upper_side(template, number):
+    plain = shapes.build(template, PARAMS[template], MOUNT)
+    marked = shapes.build(template, PARAMS[template], MOUNT, number)
+    for finger in shapes.FINGERS:
+        assert closed(marked[finger])
+        cut = volume(plain[finger]) - volume(marked[finger])
+        assert 1 < cut < 60
+        assert np.ptp(marked[finger].vertices, axis=0) == pytest.approx(
+            np.ptp(plain[finger].vertices, axis=0)
+        )
+        floor = marked[finger].vertices[
+            np.isclose(marked[finger].vertices[:, 2], 20 - shapes.ENGRAVING)
+        ]
+        # Away from the edges, and below the teeth, so that the grip face is untouched.
+        assert floor[:, 1].min() > 0.5 and floor[:, 1].max() < 5.5
+        assert np.abs(floor[:, 0]).max() < 14
+    assert volume(marked["finger_a"]) != volume(marked["finger_b"])
+
+
+def test_no_number_where_it_would_be_unreadable():
+    thin = {**PARAMS["waves"], "base": 2.0}
+    assert not shapes.label_fits(thin, 7)
+    assert shapes.label_fits(PARAMS["waves"], 7)
+    plain, marked = (shapes.build("waves", thin, None, n)["finger_a"] for n in (None, 7))
+    assert volume(plain) == volume(marked)
+
+
+def test_number_leaves_a_wall_above_the_screw_hole():
+    narrow = {**PARAMS["waves"], "width": 4.5}
+    mesh = shapes.build("waves", narrow, MOUNT, 88)["finger_b"]
+    assert closed(mesh)
+    below = mesh.vertices[:, 2][mesh.vertices[:, 2] < 4.5 - 1e-6].max()
+    assert below - (2.25 + 1.25) >= 0.5 - 1e-6

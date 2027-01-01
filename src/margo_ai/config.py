@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ from . import shapes
 TESTERS = ("simulator", "manual")
 FABRIC_PROPERTIES = ("friction", "thickness", "bend_length")
 MOUNT_KEYS = ("hole_diameter", "hole_depth", "hole_spacing")
+PLATE = (220.0, 220.0)  # A common printer plate.
 DECIMALS = 2  # Designs are rounded to 0.01 mm, finer than any FDM printer.
 
 
@@ -38,6 +39,8 @@ class Config:
     target_force: float
     repeats: int
     fabrics: dict[str, dict[str, float]]
+    # Left out of comparisons: a new printer does not change the experiment.
+    plate: tuple[float, float] = field(default=PLATE, compare=False)
 
     @classmethod
     def from_dict(cls, raw: Any) -> Config:
@@ -45,7 +48,7 @@ class Config:
             raw,
             "the experiment",
             required=("name", "tester", "shape", "test", "fabrics"),
-            optional=("seed", "batch_size", "worst_fabric_weight", "mount"),
+            optional=("seed", "batch_size", "worst_fabric_weight", "mount", "plate"),
         )
         name = raw["name"]
         if not isinstance(name, str) or not name.strip():
@@ -78,6 +81,7 @@ class Config:
             target_force=_positive(test["target_force"], "test.target_force"),
             repeats=_whole(test["repeats"], "test.repeats", minimum=1),
             fabrics=_fabrics(raw["fabrics"], tester),
+            plate=_plate(raw.get("plate", PLATE)),
         )
         config._check_something_is_printable()
         return config
@@ -99,6 +103,7 @@ class Config:
                 "repeats": self.repeats,
             },
             "fabrics": self.fabrics,
+            "plate": list(self.plate),
         }
 
     def sample(self, count: int, rng: np.random.Generator) -> list[dict[str, float]]:
@@ -218,6 +223,12 @@ def _shape(raw: Any) -> tuple[str, dict[str, float], dict[str, tuple[float, floa
     if not space:
         raise ConfigError("give at least one shape parameter a range [low, high] to search")
     return template, fixed, space
+
+
+def _plate(raw: Any) -> tuple[float, float]:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        raise ConfigError("plate must be the two sides of the printer plate, like [220, 220]")
+    return _positive(raw[0], "plate"), _positive(raw[1], "plate")
 
 
 def _fabrics(raw: Any, tester: str) -> dict[str, dict[str, float]]:

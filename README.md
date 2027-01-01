@@ -23,10 +23,11 @@ uv sync
 ```bash
 uv run margo init demo
 uv run margo run demo --designs 40
+uv run margo confirm demo
 uv run margo report demo
 ```
 
-Open `demo/report.html`. It shows the best design, how it holds each fabric, the progress of the search and who decided what.
+Open `demo/report.html`. It shows the best design, how it holds each fabric, the progress of the search and who decided what. `confirm` pulls the three best designs again, because the search flatters its winner.
 
 `--designs` is the total. If you stop the run, the same command continues where it left off.
 
@@ -36,9 +37,9 @@ Open `demo/report.html`. It shows the best design, how it holds each fabric, the
 uv run margo init gripper --tester manual
 ```
 
-1. Edit `gripper/experiment.yaml`: ranges, fabrics, forces and the screw holes of your gripper.
-2. `uv run margo suggest gripper` writes a batch of models to `gripper/designs/` and a result sheet to `gripper/sheets/`.
-3. Print each pair, `finger_a.stl` and `finger_b.stl`. The models already stand on their side, so the grip profile needs no supports.
+1. Edit `gripper/experiment.yaml`: ranges, fabrics, forces, the screw holes of your gripper and the plate size of your printer.
+2. `uv run margo suggest gripper` writes a batch of models and a result sheet to `gripper/sheets/`.
+3. Print `gripper/plates/batch-001-1.stl`. It holds the whole batch, laid out for the printer. Each fingertip has its design number and finger engraved on the side, like `17A` and `17B`, unless it is too thin for that. The models already stand on their side, so the grip profile needs no supports. Single models are in `gripper/designs/`.
 4. Mount the pair, clamp the fabric and pull it with a force gauge or a luggage scale. In the sheet, write the highest force each pull held, in newtons (1 kgf ≈ 9.8 N).
 5. `uv run margo record gripper` imports the sheet. You can import a half-filled sheet, or correct a value and import it again. Commas or semicolons between columns both work; if your spreadsheet shows everything in one column, open the sheet through Data > From Text/CSV.
 6. Go back to step 2.
@@ -46,6 +47,22 @@ uv run margo init gripper --tester manual
 If a print breaks, run `uv run margo fail gripper 7 "teeth broke off"`. The design scores zero and the search learns from it. `uv run margo unfail gripper 7` takes it back.
 
 Pulling fabric by hand can end with a sudden slip. Clamp the gripper down, pull away from your face and stay within the load your gripper allows.
+
+## Check the winner
+
+The search picks its winner from noisy pulls, so luck makes the winner look better than it is. Before you rely on it, pull the best designs again, together with the fingertip you use now:
+
+```bash
+uv run margo confirm gripper
+```
+
+There is nothing new to print. Fill in `gripper/sheets/check-001.csv`; the rows marked `current` are for the fingertip already on your gripper. After `uv run margo record gripper` you get one of these answers, based only on the new pulls:
+
+- the design is better than your current fingertip, and by how much;
+- it is worse;
+- there is no clear difference, and how many more pulls would settle it. `uv run margo confirm gripper --more 6` adds six pulls per fabric.
+
+If you have no fingertip to compare with, add `--without-current`. `--top 5` checks five designs, `--pulls 10` asks for ten pulls per fabric.
 
 ## Change your mind
 
@@ -68,12 +85,13 @@ This starts a new stage. Earlier results are reused where they still apply, and 
 
 - **Score.** Each fabric gets 0 to 1: the held force divided by the target, capped at 1. The total mixes the average with the worst fabric, half and half by default, so one fabric that always slips cannot hide behind the others.
 - **Search.** The first few designs are spread over the ranges. After that a Gaussian process predicts untested designs, and those with the highest expected improvement are proposed. Shapes that are too thin, too steep or do not fit the screw holes are skipped.
+- **Check.** A design counts as better only if the whole 95% range of the gap is above zero. In simulated trials with equal fingertips this wrongly said "better" in at most about 5% of checks. Small gaps need many pulls: with pulls scattered by 20%, five pulls per fabric reveal a gap of 0.1 in fewer than half of the checks.
 - **History.** Everything is appended to `journal.jsonl`, one JSON object per line. Simulated and measured results are never compared with each other.
 
 ## Limits
 
 - margo does not control printers or robots, and it does not invent new kinds of shapes.
-- The winner is picked from noisy tests, so its score is probably a little too good. Test it again before you rely on it.
+- Scores in the search are probably a little too good, because the winner is picked from noisy tests. Only `margo confirm` corrects for that.
 - Run one `margo` command at a time per experiment.
 
 ## Background

@@ -4,7 +4,9 @@ Folder layout:
     experiment.yaml       written by the user
     journal.jsonl         everything that happened; the only source of truth
     designs/0001/*.stl    models of each design
+    plates/batch-001-1.stl  a whole batch laid out for the printer
     sheets/batch-001.csv  result sheets for manual tests
+    sheets/check-001.csv  result sheets for checking the best designs again
 """
 
 from __future__ import annotations
@@ -19,7 +21,8 @@ from pathlib import Path
 
 import numpy as np
 
-from . import shapes
+from . import plates, shapes
+from .check import CURRENT, Check, Outcome, Who, judge
 from .config import Config, ConfigError, load_config
 from .journal import Journal, JournalError
 from .optimizer import Design, propose
@@ -90,6 +93,17 @@ class RecordResult:
     unchanged: int
     cleared: int  # Empty cells whose recorded value was kept.
     missing: int
+    check: int | None = None  # The latest check the sheet belongs to.
+
+
+@dataclass(frozen=True)
+class _Row:
+    line: int
+    check: int | None
+    who: Who
+    fabric: str
+    repeat: int
+    force: float | None
 
 
 class Lab:
@@ -100,6 +114,8 @@ class Lab:
         self.stages: list[Stage] = []
         self.tested: dict[int, Tested] = {}
         self.batches = 0
+        self.checks: list[Check] = []
+        self._latest: Path | None = None
         for event in self.journal.read():
             try:
                 self._apply(event)
@@ -122,14 +138,29 @@ class Lab:
                 self.tested[entry["id"]] = Tested(
                     entry["id"], event["batch"], self.stages[-1], entry["parameters"]
                 )
+            self._latest = self.sheet(self.batches)
+        elif event["type"] == "check_started":
+            who = [*event["designs"], *([CURRENT] if event["current"] else [])]
+            first = range(1, event["repeats"] + 1)
+            self.checks.append(
+                Check(event["check"], self.stages[-1], who, [first], {w: {} for w in who})
+            )
+            self._latest = self.check_sheet(self.checks[-1], 0)
+        elif event["type"] == "check_extended":
+            check = self.checks[event["check"] - 1]
+            check.sheets.append(range(check.repeats + 1, event["repeats"] + 1))
+            self._latest = self.check_sheet(check, len(check.sheets) - 1)
         elif event["type"] == "pulls_recorded":
             for pull in event["pulls"]:
                 key = (pull["fabric"], pull["repeat"])
-                self.tested[pull["design"]].pulls[key] = pull["force"]
+                self._pulls(pull.get("check"), pull["design"])[key] = pull["force"]
         elif event["type"] == "design_failed":
             self.tested[event["design"]].failed = event["reason"]
         elif event["type"] == "failure_withdrawn":
             self.tested[event["design"]].failed = None
+
+    def _pulls(self, check: int | None, who: Who) -> dict[tuple[str, int], float]:
+        return self.tested[who].pulls if check is None else self.checks[check - 1].pulls[who]
 
     @property
     def active(self) -> Config:
@@ -190,6 +221,106 @@ class Lab:
         config = self.active
         return score(tested.by_fabric(), config.target_force, config.worst_fabric_weight)
 
+    # Checks
+
+    def _valid_checks(self) -> list[Check]:
+        """Checks made the way the current stage tests, newest first."""
+        now = _conditions(self.active)
+        return [c for c in reversed(self.checks) if _conditions(c.stage.config) == now]
+
+    def _in_check(self, check: Check) -> list[Who]:
+        return [w for w in check.who if w == CURRENT or self.tested[w].failed is None]
+
+    def check_missing(self, check: Check, sheet: range | None = None) -> list[tuple[Who, str, int]]:
+        """Pulls still to do, leaving out designs that broke."""
+        repeats = sheet or range(1, check.repeats + 1)
+        return [pull for who in self._in_check(check) for pull in check.missing(who, repeats)]
+
+    def open_check(self) -> Check | None:
+        """The latest check, if it still waits for results."""
+        latest = next(iter(self._valid_checks()), None)
+        return latest if latest and self.check_missing(latest) else None
+
+    def outcome(self) -> Outcome | None:
+        """The latest check that was finished, or else whatever the others show so far."""
+        found = []
+        for check in self._valid_checks():
+            failed = [w for w in check.who if w not in self._in_check(check)]
+            outcome = judge(check, failed, self.active)
+            if outcome and not self.check_missing(check, check.sheets[0]):
+                return outcome
+            found += [outcome] if outcome else []
+        return found[0] if found else None
+
+    def confirm(
+        self, top: int = 3, repeats: int = 5, current: bool = True, new: bool = False
+    ) -> tuple[Path | None, bool]:
+        """Start a check of the best designs, or return the sheet of an unfinished one.
+
+        In the simulator the pulls are made at once and there is no sheet.
+        """
+        self._require_current_file()
+        check = None if new else self.open_check()
+        started = check is None
+        if check is None:
+            best = [result.id for result in self.ranking() if result.failed is None][:top]
+            if not best:
+                raise LabError("there are no results to check under the current test conditions")
+            self._write(
+                "human",
+                "check_started",
+                check=len(self.checks) + 1,
+                designs=best,
+                current=current and self.active.tester == "manual",
+                repeats=repeats,
+            )
+            check = self.checks[-1]
+        return self._continue_check(check), started
+
+    def extend(self, more: int) -> Path | None:
+        """Ask for more pulls in the latest check."""
+        self._require_current_file()
+        check = next(iter(self._valid_checks()), None)
+        if check is None:
+            raise LabError("there is no check under the current test conditions to extend")
+        if self.check_missing(check):
+            raise LabError(f"check {check.number} is unfinished; record its results first")
+        if not self._in_check(check) or self._in_check(check) == [CURRENT]:
+            raise LabError(f"every design in check {check.number} has failed; start a new one")
+        self._write("human", "check_extended", check=check.number, repeats=check.repeats + more)
+        return self._continue_check(check)
+
+    def _continue_check(self, check: Check) -> Path | None:
+        if self.active.tester == "simulator":
+            config = check.stage.config
+            pulls = []
+            for who, fabric, repeat in self.check_missing(check):
+                index = list(config.fabrics).index(fabric)
+                # One number more than in the search, so these pulls are new.
+                rng = np.random.default_rng([config.seed, who, index, repeat, check.number])
+                force = simulate_pull(config, self.tested[who].design, fabric, rng)
+                pulls.append({**_pull(who, fabric, repeat, force), "check": check.number})
+            self._write("program", "pulls_recorded", source="simulator", pulls=pulls)
+            return None
+        part = next(i for i, sheet in enumerate(check.sheets) if self.check_missing(check, sheet))
+        path = self.check_sheet(check, part)
+        if not path.exists():
+            self._save_sheet(
+                path,
+                ("check", *COLUMNS),
+                [
+                    [check.number, who, f, r, check.pulls[who].get((f, r), "")]
+                    for who in self._in_check(check)
+                    for f in check.stage.config.fabrics
+                    for r in check.sheets[part]
+                ],
+            )
+        return path
+
+    def check_sheet(self, check: Check, part: int) -> Path:
+        suffix = f"-{part + 1}" if part else ""
+        return self.folder / "sheets" / f"check-{check.number:03d}{suffix}.csv"
+
     # Actions
 
     def run(self, total: int, progress: Callable[[Tested, Score], None] | None = None) -> None:
@@ -228,6 +359,10 @@ class Lab:
                 )
             self._propose(self.config.batch_size)
         batch = self.pending()[0].batch
+        if not new:
+            # The plate size may have changed, or a design may have failed.
+            waiting = [t for t in self.tested.values() if t.batch == batch and t.failed is None]
+            self._write_plates(batch, [mesh for t in waiting for mesh in _models(t).values()])
         path = self.sheet(batch)
         if not path.exists():
             self._write_sheet(path, [t for t in self.tested.values() if t.batch == batch])
@@ -239,39 +374,62 @@ class Lab:
             if self.active.tester == "simulator":
                 raise LabError("this experiment uses the simulator, so there is nothing to record")
             raise LabError("no designs were suggested yet; start with 'margo suggest'")
-        entries, empty = _read_sheet(Path(sheet))
-        seen: set[tuple[int, str, int]] = set()
-        pulls, added, corrected, unchanged = [], 0, 0, 0
-        for line, number, fabric, repeat, force in entries:
-            tested = self.tested.get(number)
-            if tested is None or tested.stage.config.tester != "manual":
-                raise LabError(f"line {line}: design {number} was never suggested")
-            config = tested.stage.config
-            if fabric not in config.fabrics:
-                known = ", ".join(config.fabrics)
-                raise LabError(f"line {line}: unknown fabric {fabric!r} (expected {known})")
-            if not 1 <= repeat <= config.repeats:
-                raise LabError(f"line {line}: repeat must be from 1 to {config.repeats}")
-            if (number, fabric, repeat) in seen:
-                raise LabError(f"line {line}: this pull is listed twice")
-            seen.add((number, fabric, repeat))
-            before = tested.pulls.get((fabric, repeat))
-            if before == force:
+        rows = _read_sheet(Path(sheet))
+        seen: set[tuple] = set()
+        pulls, added, corrected, unchanged, cleared = [], 0, 0, 0, 0
+        for row in rows:
+            if row.force is None:
+                cleared += self._recorded(row) is not None
+                continue
+            self._require_expected(row)
+            key = (row.check, row.who, row.fabric, row.repeat)
+            if key in seen:
+                raise LabError(f"line {row.line}: this pull is listed twice")
+            seen.add(key)
+            before = self._recorded(row)
+            if before == row.force:
                 unchanged += 1
                 continue
             added += before is None
             corrected += before is not None
-            pulls.append(_pull(number, fabric, repeat, force))
+            pull = _pull(row.who, row.fabric, row.repeat, row.force)
+            pulls.append(pull if row.check is None else {**pull, "check": row.check})
         if pulls:
             self._write("human", "pulls_recorded", source=Path(sheet).name, pulls=pulls)
-        batches = {self.tested[number].batch for number, _, _ in seen}
+        batches = {self.tested[who].batch for check, who, _, _ in seen if check is None}
         missing = sum(t.missing for t in self.tested.values() if t.batch in batches)
-        cleared = sum(
-            (fabric, repeat) in self.tested[number].pulls
-            for number, fabric, repeat in empty
-            if number in self.tested
-        )
-        return RecordResult(added, corrected, unchanged, cleared, missing)
+        checks = sorted({check for check, *_ in seen if check is not None})
+        missing += sum(len(self.check_missing(self.checks[number - 1])) for number in checks)
+        last = checks[-1] if checks else None
+        return RecordResult(added, corrected, unchanged, cleared, missing, last)
+
+    def _recorded(self, row: _Row) -> float | None:
+        try:
+            return self._pulls(row.check, row.who).get((row.fabric, row.repeat))
+        except (KeyError, IndexError):
+            return None
+
+    def _require_expected(self, row: _Row) -> None:
+        """Refuse a result nobody asked for."""
+        where = f"line {row.line}"
+        if row.check is None:
+            tested = self.tested.get(row.who)
+            if tested is None or tested.stage.config.tester != "manual":
+                raise LabError(f"{where}: design {row.who} was never suggested")
+            config, repeats = tested.stage.config, tested.stage.config.repeats
+        else:
+            check = self.checks[row.check - 1] if 1 <= row.check <= len(self.checks) else None
+            if check is None or check.stage.config.tester != "manual":
+                raise LabError(f"{where}: check {row.check} was never started")
+            if row.who not in check.who:
+                name = "the current fingertip" if row.who == CURRENT else f"design {row.who}"
+                raise LabError(f"{where}: {name} is not part of check {row.check}")
+            config, repeats = check.stage.config, check.repeats
+        if row.fabric not in config.fabrics:
+            known = ", ".join(config.fabrics)
+            raise LabError(f"{where}: unknown fabric {row.fabric!r} (expected {known})")
+        if not 1 <= row.repeat <= repeats:
+            raise LabError(f"{where}: repeat must be from 1 to {repeats}")
 
     def fail(self, number: int, reason: str) -> None:
         """Mark a design that could not be printed or tested. It scores zero."""
@@ -335,33 +493,79 @@ class Lab:
             if self._same_search(t) and _conditions(t.stage.config) == _conditions(config)
         ]
         designs = propose(config, self.learned(), waiting, count, rng)
-        entries = []
-        for number, design in enumerate(designs, start=max(self.tested, default=0) + 1):
+        first = max(self.tested, default=0) + 1
+        batch = [
+            Tested(number, self.batches + 1, self.stages[-1], design)
+            for number, design in enumerate(designs, start=first)
+        ]
+        models = {t.id: _models(t) for t in batch}
+        if config.tester == "manual":
+            self._write_plates(
+                self.batches + 1, [mesh for pair in models.values() for mesh in pair.values()]
+            )
+        for number, pair in models.items():
             folder = self.folder / "designs" / f"{number:04d}"
             folder.mkdir(parents=True, exist_ok=True)
-            for finger, mesh in shapes.build(config.template, design, config.mount).items():
+            for finger, mesh in pair.items():
                 shapes.write_stl(mesh, folder / f"{finger}.stl")
-            entries.append({"id": number, "parameters": design})
+        entries = [{"id": t.id, "parameters": t.design} for t in batch]
         # Written last and as one line: a crash leaves either the whole batch or none.
         self._write("program", "batch_proposed", batch=self.batches + 1, designs=entries)
 
+    def _write_plates(self, batch: int, meshes: list[shapes.Mesh]) -> None:
+        try:
+            # The file, not the stage: a new plate size needs no new stage.
+            found = plates.arrange(meshes, self.config.plate)
+        except ValueError as error:
+            raise LabError(f"{error}. Set the size of your plate in {EXPERIMENT}") from None
+        folder = self.folder / "plates"
+        folder.mkdir(exist_ok=True)
+        for path in self.plates(batch)[len(found) :]:
+            path.unlink()
+        for index, mesh in enumerate(found):
+            shapes.write_stl(mesh, self._plate(batch, index))
+
+    def _plate(self, batch: int, index: int) -> Path:
+        return self.folder / "plates" / f"batch-{batch:03d}-{index + 1}.stl"
+
+    def plates(self, batch: int) -> list[Path]:
+        """Models of a whole batch, one file per printer plate."""
+        found: list[Path] = []
+        while (path := self._plate(batch, len(found))).exists():
+            found.append(path)
+        return found
+
     def latest_sheet(self) -> Path:
-        return self.sheet(self.batches)
+        return self._latest or self.sheet(self.batches)
 
     def sheet(self, batch: int) -> Path:
         return self.folder / "sheets" / f"batch-{batch:03d}.csv"
 
     def _write_sheet(self, path: Path, batch: list[Tested]) -> None:
+        self._save_sheet(
+            path,
+            COLUMNS,
+            [
+                [tested.id, fabric, repeat, tested.pulls.get((fabric, repeat), "")]
+                for tested in batch
+                if tested.failed is None
+                for fabric, repeat in tested.expected
+            ],
+        )
+
+    def _save_sheet(self, path: Path, columns: tuple[str, ...], rows: list[list]) -> None:
         path.parent.mkdir(exist_ok=True)
+        comma = _decimal_comma()
         # The byte order mark makes Excel read non-English fabric names correctly.
         with path.open("w", encoding="utf-8-sig", newline="") as file:
-            writer = csv.writer(file, delimiter=";" if _decimal_comma() else ",")
-            writer.writerow(COLUMNS)
-            for tested in batch:
-                for fabric, repeat in tested.expected if tested.failed is None else []:
-                    writer.writerow(
-                        [tested.id, fabric, repeat, tested.pulls.get((fabric, repeat), "")]
-                    )
+            writer = csv.writer(file, delimiter=";" if comma else ",")
+            writer.writerow(columns)
+            writer.writerows(rows)
+
+
+def _models(tested: Tested) -> dict[str, shapes.Mesh]:
+    config = tested.stage.config
+    return shapes.build(config.template, tested.design, config.mount, tested.id)
 
 
 def _conditions(config: Config) -> tuple:
@@ -369,7 +573,7 @@ def _conditions(config: Config) -> tuple:
     return config.tester, config.grip_force, config.target_force, config.fabrics
 
 
-def _pull(design: int, fabric: str, repeat: int, force: float) -> dict:
+def _pull(design: Who, fabric: str, repeat: int, force: float) -> dict:
     return {"design": design, "fabric": fabric, "repeat": repeat, "force": force}
 
 
@@ -385,10 +589,8 @@ def _decimal_comma() -> bool:
         locale.setlocale(locale.LC_NUMERIC, before)
 
 
-def _read_sheet(
-    path: Path,
-) -> tuple[list[tuple[int, int, str, int, float]], list[tuple[int, str, int]]]:
-    """Rows with a force, as (line, design, fabric, repeat, force), and rows without one."""
+def _read_sheet(path: Path) -> list[_Row]:
+    """Rows of a result sheet. Broken rows without a force are left out."""
     try:
         text = path.read_bytes().decode("utf-8-sig")
     except FileNotFoundError:
@@ -406,7 +608,10 @@ def _read_sheet(
         )
     if absent:
         raise LabError(f"{path.name} lacks the column {', '.join(absent)}")
-    entries, empty = [], []
+    is_check = "check" in reader.fieldnames
+    if not is_check and path.name.startswith("check-"):
+        raise LabError(f"{path.name} lacks the column check")
+    rows = []
     for row in reader:
         line = reader.line_num
         written = (row["held_force_n"] or "").strip()
@@ -416,20 +621,25 @@ def _read_sheet(
                 f"line {line}: too many columns. If {written},{extra[0]} is one number, "
                 f"write it as {written}.{extra[0]}"
             )
-        if not written:
-            if (row["design"] or "").isdigit() and (row["repeat"] or "").isdigit():
-                fabric = (row["fabric"] or "").strip()
-                empty.append((int(row["design"]), fabric, int(row["repeat"])))
-            continue
+        force = None
+        if written:
+            try:
+                force = float(written.replace(",", "."))
+            except ValueError:
+                force = math.nan
+            if not math.isfinite(force) or force < 0:
+                raise LabError(
+                    f"line {line}: held_force_n must be a force in newtons, not {written!r}"
+                )
         try:
-            force = float(written.replace(",", "."))
+            check = int(row["check"] or "") if is_check else None
+            name = (row["design"] or "").strip()
+            who = CURRENT if is_check and name.lower() == CURRENT else int(name)
+            repeat = int(row["repeat"] or "")
         except ValueError:
-            force = math.nan
-        if not math.isfinite(force) or force < 0:
-            raise LabError(f"line {line}: held_force_n must be a force in newtons, not {written!r}")
-        try:
-            design, repeat = int(row["design"] or ""), int(row["repeat"] or "")
-        except ValueError:
-            raise LabError(f"line {line}: design and repeat must be whole numbers") from None
-        entries.append((line, design, (row["fabric"] or "").strip(), repeat, force))
-    return entries, empty
+            if force is None:
+                continue
+            columns = "check, design and repeat" if is_check else "design and repeat"
+            raise LabError(f"line {line}: {columns} must be whole numbers") from None
+        rows.append(_Row(line, check, who, (row["fabric"] or "").strip(), repeat, force))
+    return rows
